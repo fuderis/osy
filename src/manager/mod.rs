@@ -3,12 +3,23 @@
 pub mod agent;
 pub use agent::Agent;
 
-use crate::{prelude::*, skills};
+use crate::{
+    prelude::*,
+    tools::{self, Access},
+};
 
 use anylm::api::Tool;
 use osy_share::AgentMeta;
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    sync::{LazyLock, RwLock as StdRwLock},
+};
 use tokio::{fs, task::JoinSet};
+
+/// Tool schemas of agent skills `{skill => tools}`: they are static until the agent restarts,
+/// so they are fetched over IPC once (cleared by `Manager::update` and on agent restart).
+static AGENT_TOOLS: LazyLock<StdRwLock<HashMap<String, Arc<Vec<Tool>>>>> =
+    LazyLock::new(|| StdRwLock::new(HashMap::new()));
 
 /// Agents manager state.
 pub static MANAGER: State<Manager> = State::default();
@@ -25,8 +36,10 @@ pub struct Manager {
     pub agents_doc: Arc<String>,
     /// Full set of tools for orchestrator (includes `use_skill`).
     pub tools: Arc<Vec<Tool>>,
-    /// Basic set of tools for skills scope (excludes `use_skill`).
+    /// Basic set of tools for skills scope (excludes `use_skill` and the fact tools).
     pub skill_tools: Arc<Vec<Tool>>,
+    /// Fact tools, given only to skills declared with `#[skill(facts = true)]`.
+    pub skill_fact_tools: Arc<Vec<Tool>>,
 }
 
 impl Manager {
@@ -77,35 +90,34 @@ impl Manager {
 
     /// Generates & sets the basic tools schemes.
     pub async fn gen_basic_tools() {
-        let history_tools = skills::history::tools_list();
-        let eval_tools = skills::eval::tools_list();
-        let fact_tools = skills::fact::tools_list();
-        let skill_tools = skills::skill::tools_list();
+        // every built-in tool declares who may use it (see `builtin::Access`):
+        // * the orchestrator gets all of them (and `use_skill`);
+        // * skills are isolated: no `use_skill` (recursion), no notes, and no facts unless the
+        //   skill asks for them with `facts = true`.
+        let mut tools: Vec<Tool> = vec![];
+        let mut skill_basic_tools: Vec<Tool> = vec![];
+        let mut skill_fact_tools: Vec<Tool> = vec![];
 
-        // full list of tools for main orchestrator
-        let tools: Vec<Tool> = vec![
-            history_tools.clone(),
-            eval_tools.clone(),
-            fact_tools.clone(),
-            skill_tools,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-
-        // skill-level basic tools (without use_skill to prevent recursion)
-        let skill_basic_tools: Vec<Tool> =
-            vec![eval_tools, fact_tools].into_iter().flatten().collect();
+        for (access, tool) in tools::schemas() {
+            match access {
+                Access::Main => {}
+                Access::Everywhere => skill_basic_tools.push(tool.clone()),
+                Access::WithFacts => skill_fact_tools.push(tool.clone()),
+            }
+            tools.push(tool);
+        }
 
         let mut guard = MANAGER.lock().await;
         guard.tools = arc!(tools);
         guard.skill_tools = arc!(skill_basic_tools);
+        guard.skill_fact_tools = arc!(skill_fact_tools);
     }
 
     /// Checks & updates agents list.
     #[log()]
     pub async fn update() -> Result<()> {
         info!("[Manager] Starting agents update cycle...");
+        Self::clear_tools_cache();
 
         let mut to_restart = Vec::new();
         let mut to_refresh = Vec::new();
@@ -190,9 +202,47 @@ impl Manager {
         (*MANAGER.get().tools).clone()
     }
 
-    /// Returns basic tools list for skill execution context.
-    pub async fn skill_basic_tools() -> Vec<Tool> {
-        (*MANAGER.get().skill_tools).clone()
+    /// Returns basic tools list for skill execution context
+    /// (`with_facts`: the skill is declared with `facts = true`).
+    pub async fn skill_basic_tools(with_facts: bool) -> Vec<Tool> {
+        let manager = MANAGER.get();
+        let mut tools = (*manager.skill_tools).clone();
+        if with_facts {
+            tools.extend((*manager.skill_fact_tools).iter().cloned());
+        }
+        tools
+    }
+
+    /// Returns the tool schemas of an agent skill (cached until the next refresh or restart).
+    pub async fn agent_tools(skill: &str, agent_name: &str, client: &Client) -> Result<Vec<Tool>> {
+        if let Some(tools) = AGENT_TOOLS.read().ok().and_then(|c| c.get(skill).cloned()) {
+            return Ok((*tools).clone());
+        }
+
+        let tools = client
+            .post(&format!("/skills/{skill}/tools"))
+            .header("Content-Type", "application/json")
+            .send()
+            .await
+            .map_err(|e| {
+                Error::Custom(format!(
+                    "Failed to get the `{agent_name}` agent tools list: {e}"
+                ))
+            })?
+            .json::<Vec<Tool>>()
+            .await?;
+
+        if let Ok(mut cache) = AGENT_TOOLS.write() {
+            cache.insert(skill.to_owned(), Arc::new(tools.clone()));
+        }
+        Ok(tools)
+    }
+
+    /// Drops the cached tool schemas (after a refresh or an agent restart).
+    pub fn clear_tools_cache() {
+        if let Ok(mut cache) = AGENT_TOOLS.write() {
+            cache.clear();
+        }
     }
 
     /// Returns agents list.

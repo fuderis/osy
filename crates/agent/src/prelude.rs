@@ -28,7 +28,7 @@ pub use anylm::{Schema, Tool};
 pub use chrono::{DateTime, Local, Utc};
 pub use macron::{Display, From, arc, async_recursion, async_trait, map, path, set, str};
 pub use pearce::{Bytes, Callback, Json, Paths, Response};
-pub use rigging::widgets::Confirmation;
+pub use rigging::widgets::Confirm;
 
 // Serialization
 pub use serde::{Deserialize, Serialize};

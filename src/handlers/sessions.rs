@@ -305,3 +305,70 @@ pub async fn handle_session_rules_clear(Paths(sid): Paths<SessionId>) -> Respons
         }
     }
 }
+
+// --- SESSION NOTES HANDLERS (the model's scratchpad, visible and editable by the user) ---
+
+/// API: Lists the model's notes of the session.
+#[log(sid = %sid)]
+pub async fn handle_session_notes_list(Paths(sid): Paths<SessionId>) -> Response {
+    let session_shared = session!(sid);
+
+    let notes_res = {
+        let session = session_shared.lock().await;
+        session.load_notes().await
+    };
+
+    match notes_res {
+        Ok(notes) => Response::ok().json(&notes.items),
+        Err(e) => {
+            error!("Failed to list notes for session {sid}: {e}");
+            Response::error().text(e.to_string())
+        }
+    }
+}
+
+/// API: Removes one note by ID.
+#[log(sid = %sid)]
+pub async fn handle_session_notes_remove(
+    Paths(sid): Paths<SessionId>,
+    query: Json<RemoveQuery>,
+) -> Response {
+    let Ok(note_id) = u16::try_from(query.0.id) else {
+        return Response::error().text(format!("Note `{}` not found", query.0.id));
+    };
+
+    let session_shared = session!(sid);
+
+    let remove_res = {
+        let session = session_shared.lock().await;
+        session.remove_note(note_id).await
+    };
+
+    match remove_res {
+        Ok(true) => Response::ok().text("Note removed successfully"),
+        Ok(false) => Response::error().text(format!("Note `{note_id}` not found")),
+        Err(e) => {
+            error!("Failed to remove note {note_id} for session {sid}: {e}");
+            Response::error().text(e.to_string())
+        }
+    }
+}
+
+/// API: Removes all notes of the session.
+#[log(sid = %sid)]
+pub async fn handle_session_notes_clear(Paths(sid): Paths<SessionId>) -> Response {
+    let session_shared = session!(sid);
+
+    let clear_res = {
+        let session = session_shared.lock().await;
+        session.clear_notes().await
+    };
+
+    match clear_res {
+        Ok(_) => Response::ok().text("Session notes cleared successfully"),
+        Err(e) => {
+            error!("Failed to clear notes for session {sid}: {e}");
+            Response::error().text(e.to_string())
+        }
+    }
+}

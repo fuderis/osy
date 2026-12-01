@@ -34,7 +34,8 @@ Two goals drive every design decision:
   `osy skill.tool key=value` (no LLM) → `osy do skill "task"` (one isolated skill) → `osy chat` (full orchestrator).
 * **Isolated skills.** A skill gets only the task text written by the orchestrator: no chat history. Its output returns as a short result.
 * **Bounded loops.** Retries and iterations are capped; when automatic recovery runs out, the user decides via a dialog.
-* **Interactive dialogs.** Agents can ask the user to confirm, type, pick, enter a secret, or run a script on the client machine.
+* **Interactive dialogs.** Agents and the model itself (`ask_user`) can ask the user to confirm, type, pick, enter a secret, or run a script
+  (optionally as root) on the client machine. Secrets entered this way never reach the model. See [docs/dialogs.md](docs/dialogs.md).
 
 ### Memory
 
@@ -42,7 +43,8 @@ Two goals drive every design decision:
 |---|---|---|---|
 | **Rules** | user | session or global | always |
 | **Facts** | model or user | user, across sessions | hybrid search: meaning (cosine) + exact words |
-| **Dialog map** | kernel | session | always, one truncated line per turn |
+| **Notes** | model | session | always, ≤ 12 short lines the model keeps for itself (`/notes`) |
+| **Dialog map** | kernel | session | always, one truncated line per turn, older turns as a rolling summary |
 | **History** | kernel | session | last exchange + `read_history` on demand |
 
 ### Self-healing
@@ -57,7 +59,7 @@ Details and known gaps: [docs/self-healing.md](docs/self-healing.md).
 ## Quickstart
 
 **Requirements:** Rust (2024 edition), `jq` (used by `make build`), Linux / macOS / BSD.
-Windows support is incomplete: agent management currently relies on Unix sockets.
+Windows is not supported: agents live behind Unix sockets.
 
 ```bash
 git clone https://github.com/fuderis/osy-kernel.git osy && cd osy
@@ -72,7 +74,7 @@ osy test.hello name=Bob       # call a tool directly, no LLM
 osy status                    # check the kernel and agents
 ```
 
-Inside the chat: `/facts`, `/rules`, `/clear`, `/help`, `/exit`.
+Inside the chat: `/facts`, `/rules`, `/notes`, `/clear`, `/help`, `/exit`.
 
 | Command | Purpose |
 |---|---|
@@ -80,6 +82,7 @@ Inside the chat: `/facts`, `/rules`, `/clear`, `/help`, `/exit`.
 | `do` / `{skill} {payload..}` | Run a skill or tool |
 | `agent list` / `agent new` | List agents / scaffold a new one |
 | `server start\|stop\|restart\|status` | Kernel server control |
+| `facts eval <cases.jsonl>` | Measure fact retrieval quality (recall, MRR, noise) |
 | `status`, `refresh`, `config`, `trace` | Health, reload, edit config, live logs |
 
 ## Writing an agent
@@ -89,7 +92,7 @@ osy agent new weather "Weather agent"
 ```
 
 ```rust
-#[derive(AgentSkill, Clone, Copy, Debug, Display, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[derive(Skill, Clone, Copy, Debug, Display, Serialize, Deserialize, Eq, PartialEq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[display(rename_all = "snake_case")]
 pub enum SkillKind {
@@ -99,7 +102,8 @@ pub enum SkillKind {
 }
 ```
 
-The macro generates the skill prompt, tool schemas and dispatch. You implement the handler and stream `Event`s back.
+The macro generates the skill prompt, tool schemas and dispatch. You implement the handler and stream `Event`s back
+(see [docs/agent-guide.md](docs/agent-guide.md): confirmations, status streams, `current_path`, skill prompts).
 
 ## Official agents
 
@@ -113,7 +117,7 @@ The macro generates the skill prompt, tool schemas and dispatch. You implement t
 
 ## Documentation
 
-Architecture, request algorithms, self-healing, memory and improvement proposals: **[docs/](docs/README.md)**.
+Architecture, request algorithms, dialogs, agent guide, self-healing, memory and improvement proposals: **[docs/](docs/README.md)**.
 
 ## Roadmap
 
@@ -121,9 +125,11 @@ Architecture, request algorithms, self-healing, memory and improvement proposals
 * [x] Long-term facts (RAG), rules, dialog map
 * [x] Embedded JS runtime, interactive dialogs
 * [x] Tool errors returned to the model, no duplicate retries, loop guard
-* [ ] Session notes (the model's own scratchpad)
+* [x] Session notes (the model's own scratchpad)
+* [x] `ask_user`: the model asks for confirmation, data, a choice or a secret; sudo scripts
+* [x] `run_script`: shell scripts on the user's machine; read-only ones run silently, changes and dangerous commands need a confirmation
 * [x] Fact retrieval without translation round trips; hybrid search (cosine + exact words)
-* [ ] Token accounting and per-turn budgets
+* [x] Estimated token accounting and per-turn budget (exact provider usage: pending)
 * [ ] Native web search
 
 Contributions are welcome, especially in Rust systems code, IPC design and agent orchestration.

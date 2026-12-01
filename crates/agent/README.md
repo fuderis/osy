@@ -4,12 +4,15 @@
 
 <h1 align="center">Osy AGENT_NAME Agent</h1>
 <p align="center">
-  <strong>Local ... agent for Osy Kernel</strong><br>
+  <strong>Agent for Osy Kernel</strong><br>
 </p>
 
 ## Overview
 
-**Osy AGENT_NAME** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing ... over lightning-fast IPC.
+**Osy AGENT_NAME** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing its tools to the orchestrator over local IPC.
+
+The template ships with four example tools (`hello`, `progress`, `confirm_demo`, `where`) in `src/skills/test.rs`:
+replace them with your own. See [docs/agent-guide.md](https://github.com/fuderis/osy-kernel/blob/main/docs/agent-guide.md).
 
 ---
 

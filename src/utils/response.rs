@@ -1,13 +1,17 @@
 use crate::prelude::*;
 
+use crate::utils::{self, Elevation, Password, SudoAuth};
+
 use osy_share::{CommandResult, Dialog, Event};
 use rigging::{
     Stylize,
     render::SubWidgetPosition,
     style::{Align, LineStyle, SpinnerStyle},
+    widgets::Confirm,
 };
-use std::process::Stdio;
-use tokio::{io::AsyncWriteExt, process::Command};
+
+/// Attempts to type the sudo password.
+const SUDO_ATTEMPTS: usize = 3;
 
 /// Renders CLI response widget.
 pub async fn render_response<T>(url: String, body: T) -> Result<()>
@@ -33,6 +37,7 @@ where
         .handler(move |mut ctx| async move {
             let mut full_response = String::new();
             let mut status_msg: Option<String> = None;
+            let mut usage_line: Option<String> = None;
 
             // establish async SSE event stream connection with server
             let res = Client::tcp()
@@ -92,111 +97,161 @@ where
 
                             // --- Interactive Dialog Event Handling ---
                             Event::Dialog(dialog_event) => match dialog_event {
-                                // bash execution in background with explicit sudo check
-                                Dialog::Script { id, code, use_sudo } => {
-                                    #[cfg(target_os = "linux")]
-                                    {
-                                        // if sudo is required, check ‘sudo -n true’ with suppressed output
-                                        let sudo_valid = if use_sudo {
-                                            Command::new("sudo")
-                                                .arg("-n")
-                                                .arg("true")
-                                                .stdout(Stdio::null())
-                                                .stderr(Stdio::null())
-                                                .status()
-                                                .await
-                                                .map(|s| s.success())
-                                                .unwrap_or(false)
-                                        } else {
-                                            true
-                                        };
+                                // script execution on this machine (confirmation, sudo, capture)
+                                Dialog::Script {
+                                    id,
+                                    code,
+                                    use_sudo,
+                                    needs_confirm,
+                                } => {
+                                    // 1. the user sees the script and decides. `needs_confirm`
+                                    // is `false` only for a sender that has already asked the
+                                    // user itself (`Dialog::confirmed_script`, agents). Otherwise
+                                    // the client classifies the script by itself (`utils::guard`):
+                                    // read-only scripts run silently, everything else (and
+                                    // anything dangerous) asks. The model's `run_script` always
+                                    // sends `true`: it cannot skip the check.
+                                    let assessment = utils::assess(&code, use_sudo);
+                                    let mode = Config::get().execution.script_confirm;
+                                    let mut approved = true;
+                                    if needs_confirm && utils::needs_confirmation(mode, &assessment) {
+                                        let confirm_block =
+                                            super::confirm_widget(utils::confirm_prompt(
+                                                &code,
+                                                use_sudo,
+                                                assessment.warning(),
+                                            ));
 
-                                        // if sudo is needed but there is no valid session, request the password via the TUI widget
-                                        if use_sudo && !sudo_valid {
-                                            let input_block = super::input_widget()
-                                                .title(
-                                                    " [sudo] password required "
-                                                        .bold()
-                                                        .with(brand_color),
-                                                    Align::TopLeft,
-                                                )
-                                                .margin_bottom(1)
-                                                .secret(true);
+                                        approved = matches!(
+                                            ctx.show_sub_widget(
+                                                confirm_block,
+                                                SubWidgetPosition::Replace,
+                                            )
+                                            .await,
+                                            Ok(Some(Confirm::Yes)) | Ok(Some(Confirm::Always))
+                                        );
+                                    }
 
-                                            if let Ok(password) = ctx
-                                                .show_sub_widget(
-                                                    input_block,
-                                                    SubWidgetPosition::Replace,
-                                                )
-                                                .await
-                                            {
-                                                if !password.trim().is_empty() {
-                                                    // validate and cache the session using sudo -S -v.
-                                                    if let Ok(mut child) = Command::new("sudo")
-                                                        .arg("-S")
-                                                        .arg("-v")
-                                                        .stdin(Stdio::piped())
-                                                        .stdout(Stdio::null())
-                                                        .stderr(Stdio::null())
-                                                        .spawn()
-                                                    {
-                                                        if let Some(mut stdin) = child.stdin.take()
-                                                        {
-                                                            let _ = stdin
-                                                                .write_all(password.as_bytes())
-                                                                .await;
-                                                        }
-                                                        let _ = child.wait().await;
+                                    // 2. privileges: the WHOLE script runs as root, the password
+                                    // goes to sudo's stdin and is never stored on disk
+                                    let mut refusal: Option<String> = if approved {
+                                        None
+                                    } else {
+                                        Some(
+                                            "The user declined to run the script. Do not run it \
+                                             again: ask the user what they want instead."
+                                                .to_string(),
+                                        )
+                                    };
+                                    let mut passwordless = false;
+                                    let mut password: Option<Password> = None;
+
+                                    if approved && use_sudo {
+                                        match utils::sudo_probe().await {
+                                            SudoAuth::Ready => passwordless = true,
+                                            SudoAuth::Unavailable(why) => {
+                                                refusal = Some(format!("sudo is not available: {why}"));
+                                            }
+                                            SudoAuth::NeedsPassword => {
+                                                // a fresh password from the previous script
+                                                if let Some(cached) = utils::cached_password() {
+                                                    if utils::sudo_check_password(&cached).await {
+                                                        password = Some(cached);
+                                                    } else {
+                                                        utils::forget_password();
                                                     }
+                                                }
+
+                                                let mut attempt = 0;
+                                                while password.is_none() && attempt < SUDO_ATTEMPTS {
+                                                    attempt += 1;
+                                                    let title = if attempt == 1 {
+                                                        " [sudo] password required "
+                                                    } else {
+                                                        " [sudo] wrong password, try again "
+                                                    };
+                                                    let input_block = super::input_widget()
+                                                        .title(
+                                                            title.bold().with(brand_color),
+                                                            Align::TopLeft,
+                                                        )
+                                                        .margin_bottom(1)
+                                                        .secret(true);
+
+                                                    match ctx
+                                                        .show_sub_widget(
+                                                            input_block,
+                                                            SubWidgetPosition::Replace,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(Some(typed)) if !typed.is_empty() => {
+                                                            let typed = Password::new(
+                                                                typed.trim_end_matches(['\r', '\n']),
+                                                            );
+                                                            if utils::sudo_check_password(&typed).await {
+                                                                utils::remember_password(&typed);
+                                                                password = Some(typed);
+                                                            }
+                                                        }
+                                                        // cancelled or left empty
+                                                        _ => {
+                                                            refusal = Some(
+                                                                "The sudo password was not provided."
+                                                                    .to_string(),
+                                                            );
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+
+                                                if password.is_none() && refusal.is_none() {
+                                                    refusal = Some(format!(
+                                                        "Incorrect sudo password ({SUDO_ATTEMPTS} attempts)."
+                                                    ));
                                                 }
                                             }
                                         }
                                     }
 
-                                    let running_status = format!(
-                                        "{}\n{}",
-                                        "Executing script:".yellow().bold(),
-                                        code.lines()
-                                            .map(|l| format!("  {l}"))
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                            .dim()
-                                    );
+                                    // 3. run (or report the refusal)
+                                    let result_payload: CommandResult = match refusal {
+                                        Some(reason) => utils::failure(reason),
+                                        None => {
+                                            let heading = if use_sudo {
+                                                "Executing script as root:"
+                                            } else {
+                                                "Executing script:"
+                                            };
+                                            let running_status = format!(
+                                                "{}\n{}",
+                                                heading.yellow().bold(),
+                                                code.lines()
+                                                    .map(|l| format!("  {l}"))
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n")
+                                                    .dim()
+                                            );
 
-                                    status_msg = Some(running_status);
+                                            status_msg = Some(running_status);
+                                            update_ui(
+                                                &mut ctx.state,
+                                                &full_response,
+                                                status_msg.as_deref(),
+                                            );
+                                            ctx.sync();
+                                            ctx.notify();
 
-                                    update_ui(
-                                        &mut ctx.state,
-                                        &full_response,
-                                        status_msg.as_deref(),
-                                    );
-                                    ctx.sync();
-                                    ctx.notify();
-
-                                    #[cfg(target_os = "windows")]
-                                    let output =
-                                        Command::new("cmd").arg("/C").arg(&code).output().await;
-
-                                    #[cfg(not(target_os = "windows"))]
-                                    let output =
-                                        Command::new("bash").arg("-c").arg(&code).output().await;
-
-                                    let result_payload = match output {
-                                        Ok(out) => CommandResult {
-                                            stdout: String::from_utf8_lossy(&out.stdout)
-                                                .to_string(),
-                                            stderr: String::from_utf8_lossy(&out.stderr)
-                                                .to_string(),
-                                            exit_code: out.status.code().unwrap_or(-1) as i16,
-                                            success: out.status.success(),
-                                        },
-                                        Err(e) => CommandResult {
-                                            stdout: String::new(),
-                                            stderr: e.to_string(),
-                                            exit_code: -1,
-                                            success: false,
-                                        },
+                                            let elevation = match (&password, passwordless) {
+                                                (Some(pw), _) => Elevation::Password(pw),
+                                                (None, true) => Elevation::Passwordless,
+                                                (None, false) => Elevation::User,
+                                            };
+                                            utils::run_script(&code, elevation).await
+                                        }
                                     };
+                                    // the password is overwritten with zeros here
+                                    drop(password);
 
                                     let callback_url = format!("{base_url}/callback/{id}");
                                     let _ = Client::tcp()
@@ -239,69 +294,43 @@ where
                                     }
                                 }
 
-                                // prompt text input
-                                Dialog::Prompt {
+                                // text input (single line, multiline or secret)
+                                Dialog::Input {
                                     id,
                                     prompt,
                                     placeholder,
                                     default,
                                     multiline,
-                                } => {
-                                    let is_multi = multiline.unwrap_or(false);
-                                    let mut input_block = super::input_widget()
-                                        .title(prompt.bold().with(brand_color), Align::TopLeft)
-                                        .margin_bottom(1)
-                                        .multiline(is_multi);
-
-                                    if let Some(ph) = placeholder {
-                                        input_block = input_block.placeholder(ph.with(alt_color));
-                                    }
-                                    if let Some(def) = default {
-                                        input_block = input_block.default_val(def);
-                                    }
-
-                                    if let Ok(res) = ctx
-                                        .show_sub_widget(input_block, SubWidgetPosition::Replace)
-                                        .await
-                                    {
-                                        let value = if res.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(res)
-                                        };
-                                        let callback_url = format!("{base_url}/callback/{id}");
-                                        let _ = Client::tcp()
-                                            .post(&callback_url)
-                                            .json(&value)
-                                            .send()
-                                            .await;
-                                    }
-                                }
-
-                                // secret input
-                                Dialog::Secret {
-                                    id,
-                                    prompt,
-                                    placeholder,
+                                    secret,
                                 } => {
                                     let mut input_block = super::input_widget()
                                         .title(prompt.bold().with(brand_color), Align::TopLeft)
-                                        .margin_bottom(1)
-                                        .secret(true);
+                                        .margin_bottom(1);
 
+                                    if secret {
+                                        // hidden input is a single line without a pre-filled value
+                                        input_block = input_block.secret(true);
+                                    } else {
+                                        input_block = input_block.multiline(multiline);
+                                        if let Some(def) = default {
+                                            input_block = input_block.default_val(def);
+                                        }
+                                    }
                                     if let Some(ph) = placeholder {
                                         input_block = input_block.placeholder(ph.with(alt_color));
                                     }
 
-                                    if let Ok(res) = ctx
+                                    if let Ok(Some(res)) = ctx
                                         .show_sub_widget(input_block, SubWidgetPosition::Replace)
                                         .await
                                     {
-                                        let value = if res.trim().is_empty() {
-                                            None
+                                        // a secret is sent as typed (spaces may belong to it)
+                                        let empty = if secret {
+                                            res.is_empty()
                                         } else {
-                                            Some(res)
+                                            res.trim().is_empty()
                                         };
+                                        let value = if empty { None } else { Some(res) };
                                         let callback_url = format!("{base_url}/callback/{id}");
                                         let _ = Client::tcp()
                                             .post(&callback_url)
@@ -329,12 +358,26 @@ where
                                 }
                             },
 
+                            Event::Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                estimated,
+                            } => {
+                                let approx = if estimated { "~" } else { "" };
+                                usage_line = Some(format!(
+                                    "tokens {approx}{prompt_tokens} in / {approx}{completion_tokens} out"
+                                ));
+                            }
+
                             Event::Finish => {
                                 if !full_response.trim().is_empty() {
                                     let _ = status_msg.take();
                                 }
 
-                                update_ui(&mut ctx.state, &full_response, status_msg.as_deref());
+                                // the token footer is the last line of the finished answer
+                                let footer = usage_line.take().map(|u| format!("{}", u.italic().dim()));
+                                let status = status_msg.clone().or(footer);
+                                update_ui(&mut ctx.state, &full_response, status.as_deref());
                                 break;
                             }
                         }

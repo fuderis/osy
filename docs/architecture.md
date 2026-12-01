@@ -1,34 +1,33 @@
-# Архитектура Osy Kernel
+# Osy Kernel architecture
 
-## Идея
+## Idea
 
-Osy — **ядро-оркестратор**, а не «ещё один агентный фреймворк».
-Пользователь общается с одним ИИ (оркестратором). Вся реальная работа делается
-**агентами** — отдельными процессами с маленькими атомарными tools.
-Оркестратор видит только короткий итоговый текст, а не сырые JSON и логи инструментов.
+Osy is an **orchestrating kernel**, not "yet another agent framework". The user talks to one AI (the orchestrator).
+All real work is done by **agents**: separate processes with small atomic tools.
+The orchestrator sees only a short final text, not raw JSON and tool logs.
 
-Проект оптимизируется под две вещи:
+The project optimizes two things:
 
-1. **Экономия токенов.** Тяжёлый контекст не копится: tool-трейсы не сохраняются, история заменена
-   «картой диалога», знания о пользователе подтягиваются через RAG, математика уходит в JS-движок, а прямые вызовы
-   (`osy skill.tool {...}`) вообще не используют LLM.
-2. **Эргономика агентов.** Агент = один бинарник и один `enum` с derive-макросом `AgentSkill`.
-   Транспорт, схемы tools, жизненный цикл и диалоги берёт на себя ядро.
+1. **Token economy.** Heavy context does not accumulate: tool traces are not stored, history is replaced by a "dialog map"
+   (plus a rolling summary of old turns), user knowledge is pulled through RAG, math goes to a JS engine, and direct calls
+   (`osy skill.tool {...}`) use no LLM at all. A single skill result is shown to the user as is, without a rewriting round.
+2. **Agent ergonomics.** An agent is one binary and one `enum` with the `Skill` derive macro.
+   Transport, tool schemas, lifecycle and dialogs are handled by the kernel ([agent-guide.md](agent-guide.md)).
 
-## Топология
+## Topology
 
-Звезда: все агенты общаются только с ядром, друг с другом — никогда.
+A star: all agents talk only to the kernel, never to each other.
 
 ```mermaid
 flowchart LR
     CLI["osy CLI / chat<br/>(TUI, rigging)"] -- "HTTP + SSE<br/>127.0.0.1:7878" --> K
     subgraph K["Kernel (osy serve)"]
         direction TB
-        H["handlers"] --> Q["handle_query<br/>(оркестратор)"]
-        Q --> S["handle_skill<br/>(цикл skill)"]
-        Q --> M["Memory: rules · facts · history"]
+        H["handlers"] --> Q["handle_query<br/>(orchestrator)"]
+        Q --> S["handle_skill<br/>(skill loop)"]
+        Q --> M["Memory: rules · facts · notes · history"]
         Q --> JS["Boa JS runtime"]
-        MG["Manager (процессы агентов)"]
+        MG["Manager (agent processes)"]
     end
     S -- "UDS / SSE" --> A1["osy-system"]
     S -- "UDS / SSE" --> A2["osy-forge"]
@@ -37,139 +36,128 @@ flowchart LR
     S -. "completions" .-> LLM
 ```
 
-- CLI ↔ ядро: **TCP на localhost** (`Client::tcp()`), ответ — SSE-поток `Event`.
-- Ядро ↔ агенты: **Unix Domain Socket** `$cache/osy-{name}/socket.sock`.
+- CLI ↔ kernel: **TCP on localhost** (`Client::tcp()`), the response is an SSE stream of `Event`.
+- Kernel ↔ agents: **Unix Domain Socket** `$cache/osy-{name}/socket.sock`.
 
-## Структура репозитория
+## Repository layout
 
-| Путь | Роль |
+| Path | Role |
 |---|---|
-| `src/` | Бинарник ядра `osy` (CLI + сервер `serve`) |
-| `crates/share` | DTO и протокол: `Event`, `Dialog`, `Skill`, `AgentMeta`, запросы, `SessionId`, `UserFact`, `UserRule`, трейт `SkillExt` |
-| `crates/skill` | proc-macro `#[derive(AgentSkill)]`: генерирует `skills_list()`, `tools_list()`, `tool_call()` |
-| `crates/agent` | Шаблон агента (`osy agent new`); встроен в бинарник через `include_dir!` |
+| `src/` | The `osy` kernel binary (CLI + the `serve` server) |
+| `crates/share` | DTOs and protocol: `Event`, `Dialog`, `Skill`, `AgentMeta`, queries, `SessionId`, `UserFact`, `UserRule`, `SessionNotes`, the `SkillExt` trait |
+| `crates/skill` | proc-macro `#[derive(Skill)]`: generates `skills_list()`, `tools_list()`, `tool_call()` |
+| `crates/agent` | Agent template (`osy agent new`), embedded into the binary via `include_dir!` |
 
-Внешние крейты экосистемы (не в архиве): `rigging` (TUI/CLI), `anylm` (клиент LLM и embeddings),
-`cistern` (Sled + LanceDB), `pearce` (Axum, UDS, SSE, callbacks), `atoman` (state, config, logger), `macron` (макросы).
+External ecosystem crates (not in the repository): `rigging` (TUI/CLI), `anylm` (LLM and embeddings client),
+`cistern` (Sled + LanceDB), `pearce` (Axum, UDS, SSE, callbacks), `atoman` (state, config, logger), `macron` (macros).
 
-### Модули ядра (`src/`)
+### Kernel modules (`src/`)
 
-| Модуль | Содержимое |
+| Module | Contents |
 |---|---|
-| `main.rs` | Таблица CLI-команд и маршрутов сервера |
-| `handlers/query.rs` | **Главный цикл оркестратора** (`handle_query`) |
-| `handlers/skills.rs` | **Цикл skill** (`handle_skill`) и эндпоинт прямого skill-запроса |
-| `handlers/tools.rs` | Вызов одного tool агента по IPC, автовосстановление агента, проброс диалогов |
-| `handlers/sessions.rs`, `users.rs` | CRUD сессий, фактов, правил |
-| `skills/` | Встроенные tools: `use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history` |
-| `user/mod.rs` | `UserState`: Sled (метаданные, правила) и LanceDB (факты), сохранение и поиск фактов |
-| `user/session.rs` | `Session`: история пар, локальные правила, карта диалога (с кэшем), клонирование |
-| `manager/` | Запуск, проверка и перезапуск агентов, генерация списка skills и tools |
-| `runtime/` | Песочница Boa JS с лимитом итераций |
-| `utils/` | Embeddings, подготовка запроса к фактам, backoff, TUI-виджеты, рендер событий |
-| `commands/` | Реализация CLI-команд (`chat`, `do`, `server`, `agent`, `trace`, `status`) |
+| `main.rs` | CLI command table and server routes |
+| `handlers/query.rs` | **The orchestrator loop** (`handle_query`) |
+| `handlers/skills.rs` | **The skill loop** (`handle_skill`) and the direct skill query endpoint |
+| `handlers/tools.rs` | Calling one agent tool over IPC, agent auto-recovery, dialog relay, secret substitution |
+| `handlers/sessions.rs`, `users.rs` | CRUD of sessions, notes, facts, rules |
+| `builtin/` | Built-in tools, one file per tool, registered in `builtin/mod.rs` (`builtin!` list: parsing, schemas, scopes, dispatch): `use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script` |
+| `user/mod.rs` | `UserState`: Sled (metadata, rules) and LanceDB (facts), saving and searching facts |
+| `user/session.rs` | `Session`: pairs history, local rules, **notes**, dialog map (cached) with the rolling summary, cloning |
+| `manager/` | Starting, checking and restarting agents, building the skill list and tool lists, the agent tool-schema cache |
+| `runtime/` | Boa JS sandbox with an iteration limit |
+| `commands/` | CLI command implementations (`chat`, `do`, `server`, `agent`, `trace`, `status`, `facts eval`) |
+| `utils/` | Embeddings, fact query building, backoff, error classification, token accounting, script runner (sudo, timeout), **script safety guard** (`guard.rs`), secrets vault, TUI widgets, event rendering |
 
-## Хранилище
+## Storage
 
 ```
 $share$/users/{uid}/
-├── userdata/            Sled: user_metadata, rules (глобальные)
-├── context/             LanceDB: таблица facts (вектор + UserFact)
-└── sessions/{sid}/      Sled: metadata, message(0..N) пары User→Assistant, rules (локальные)
+├── userdata/            Sled: user_metadata, rules (global)
+├── context/             LanceDB: table facts (vector + UserFact)
+└── sessions/{sid}/      Sled: metadata, message(0..N) User→Assistant pairs, rules (local), notes, summary
 ```
 
-- `uid = 0` — **эфемерный** пользователь: сессия стирается с диска при `finish`.
-- В истории хранятся только пары *(исходное сообщение пользователя, финальный ответ)*. Tool-вызовы и промежуточные сообщения не записываются.
-- `UserState` и `Session` живут в памяти, пока есть активные сессии (`evict_if_idle`).
+- `uid = 0` is an **ephemeral** user: the session is erased from disk on `finish`.
+- History keeps only pairs *(original user message, final answer)*. Tool calls and intermediate messages are not stored.
+- `UserState` and `Session` live in memory while there are active sessions (`evict_if_idle`).
 
-## HTTP API ядра
+## Kernel HTTP API
 
-| Группа | Маршруты |
+| Group | Routes |
 |---|---|
 | Health | `GET /ping`, `/status`, `/refresh`, `/options` |
-| Users | `POST /users/{uid}/sessions`; `facts/{list,set,remove,clear,search}`; `rules/{list,set,remove,clear}` |
-| Sessions | `POST /sessions/{sid}/{metadata,init,finish,rename,clear,remove,clone}`; `rules/{list,set,remove,clear}` |
-| Запросы | `POST /sessions/{sid}/query` (оркестратор), `/sessions/{sid}/skills/{skill}/query` (один skill), `/skills/{skill}/call/{tool}` (прямой tool) |
-| Callback | `/callback/{id}` — ответы на `Dialog` |
+| Users | `POST /users/{uid}/sessions`; `facts/{list,set,remove,clear,search,probe,reindex}`; `rules/{list,set,remove,clear}` |
+| Sessions | `POST /sessions/{sid}/{metadata,init,finish,rename,clear,remove,clone}`; `rules/{list,set,remove,clear}`; `notes/{list,remove,clear}` |
+| Queries | `POST /sessions/{sid}/query` (orchestrator), `/sessions/{sid}/skills/{skill}/query` (one skill), `/skills/{skill}/call/{tool}` (direct tool) |
+| Callback | `/callback/{id}`: answers to `Dialog` |
 
-## Протокол событий
+## Event protocol
 
-Поток от ядра к клиенту — SSE с JSON `Event`:
+The stream from kernel to client is SSE with JSON `Event`:
 
-| Event | Назначение |
+| Event | Purpose |
 |---|---|
-| `Thinking(String)` | Статус выполнения |
-| `Answer(String)` | Токены ответа |
-| `Error(String)` | Ошибка (не обязательно фатальная) |
-| `Dialog(Dialog)` | Интерактивный запрос к пользователю |
-| `Finish` | Конец потока |
+| `Thinking(String)` | Execution status |
+| `Answer(String)` | Answer tokens |
+| `Error(String)` | An error (not necessarily fatal) |
+| `Dialog(Dialog)` | An interactive request to the user |
+| `Usage { prompt_tokens, completion_tokens, estimated }` | Token usage of the finished query, counted locally with the `anylm` tokenizer (right before `Finish`; `estimated = true` means not reported by the provider) |
+| `Finish` | End of stream |
 
-`Dialog`: `Script`, `Confirm`, `Prompt` (в т.ч. multiline), `Secret`, `Select`.
-Каждый диалог содержит `id`. Ядро (или агент) регистрирует `Callback::register(id)` и ждёт, пока клиент отправит
-результат на `/callback/{id}`. Диалоги агента ядро ретранслирует клиенту и возвращает ответ агенту по IPC.
-`Dialog::Script` исполняется **на стороне CLI** (bash или cmd, опционально с sudo) и возвращает `CommandResult`.
+`Dialog`: `Script`, `Confirm`, `Input` (single line, multiline or `secret`), `Select`. Details, sudo and the model-facing
+`ask_user` tool: [dialogs.md](dialogs.md). `Dialog::Script` is executed **on the CLI side** and returns a `CommandResult`;
+the CLI classifies the script and asks unless it is provably read-only (`needs_confirm = true`, the default); see [scripts.md](scripts.md).
 
-> ⚠️ CLI выполняет `Script` сразу, без собственного подтверждения. Если нужно согласие пользователя, агент обязан
-> сам прислать `Dialog::Confirm` перед `Script`. README говорит об «approvals», но гарантии на уровне ядра нет.
-
-## Контракт агента
+## Agent contract
 
 ```
-osy-<name> metadata    → JSON AgentMeta (name, description, version, skills{name→Skill}, sock_path)
-osy-<name> serve       → HTTP на UDS:
+osy-<n> metadata    → JSON AgentMeta (name, description, version, skills{name→Skill}, sock_path)
+osy-<n> serve       → HTTP on UDS:
     GET  /ping, /refresh
     POST /skills/list
-    POST /skills/{skill}/tools            → Vec<Tool> (JSON-схемы)
-    POST /skills/{skill}/call/{tool}      → SSE Event (Answer / Dialog / Error / Finish)
+    POST /skills/{skill}/tools            → Vec<Tool> (JSON schemas)
+    POST /skills/{skill}/call/{tool}      → SSE Event (Answer / Thinking / Dialog / Error / Finish)
 ```
 
-Определение skill (весь код агента-шаблона):
+The agent template is a single `enum` with `Skill` and one handler per tool ([agent-guide.md](agent-guide.md)).
+The macro generates the skill system prompt ("Your domain responsibility: …"), tool schemas from `#[derive(Schema)]` structs and
+the `tool_call` dispatcher. `Skill` carries `name`, `description`, `prompt` and `facts` (`#[skill(facts = true)]`).
 
-```rust
-#[derive(AgentSkill, ...)]
-pub enum SkillKind {
-    /// Test skill.
-    #[tool(name = "hello", description = "Prints hello.")]
-    Test,
-}
-```
+### Agent lifecycle (`manager/`)
 
-Макрос генерирует системный промпт skill («Your domain responsibility: …»),
-схемы tools из `#[derive(Schema)]` структур и диспетчер `tool_call` по имени. Нужно написать `handle_hello(tx, query)` в модуле `test`.
+1. `Manager::init` scans the kernel directory (`$/`) for `osy-*` binaries.
+2. For each: `osy-x metadata` → `AgentMeta`; start `osy-x serve`; wait for `/ping` over UDS (50 tries, 100 ms each).
+3. An agent is bound to the kernel: `PR_SET_PDEATHSIG=SIGKILL` on Linux, exit on stdin close on macOS.
+4. `Manager::gen_doc` builds the skill list for the orchestrator system prompt.
+5. `osy refresh` → `Manager::update`: dead agents and agents with a newer binary (mtime) are restarted, the rest get `/refresh`
+   (re-read config). Liveness is checked with an IPC `/ping`, not a raw Unix socket. The tool-schema cache is cleared.
 
-### Жизненный цикл агента (`manager/`)
+## What each participant sees
 
-1. `Manager::init` сканирует каталог ядра (`$/`) на бинарники `osy-*`.
-2. Для каждого: `osy-x metadata` → `AgentMeta`; запуск `osy-x serve`; ожидание `/ping` по UDS (50 попыток по 100 мс).
-3. Агент привязан к ядру: на Linux `PR_SET_PDEATHSIG=SIGKILL`, на macOS — выход при закрытии stdin.
-4. `Manager::gen_doc` собирает список skills для системного промпта оркестратора.
-5. `osy refresh` → `Manager::update`: мёртвые агенты и агенты с более новым бинарником (mtime) перезапускаются, остальным шлётся `/refresh` (перечитать конфиг).
-
-## Что видит каждый участник
-
-| | Оркестратор | Skill (LLM-цикл агента) |
+| | Orchestrator | Skill (agent LLM loop) |
 |---|---|---|
-| История чата | последняя пара + карта диалога | нет |
-| Rules, facts (авто-RAG) | да | нет |
-| Список skills | да | нет |
-| Tools | `use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history` | `js_eval`, `remember_fact`, `search_fact` + tools агента |
-| Вход | сообщение пользователя | только `query`, переданный оркестратором |
+| Chat history | last pair + dialog map (+ rolling summary of old turns) | none |
+| Rules, facts (auto-RAG), notes | yes | no |
+| Skill list | yes | no |
+| Tools | `use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script` | `js_eval`, `ask_user` + the agent's tools (+ `remember_fact`, `search_fact` only with `facts = true`). Who may use a built-in tool is declared by its `Access` |
+| Input | the user's message | only the `query` written by the orchestrator |
 
-Агенты «не имеют доступа к пользовательскому контексту». Точнее: они не видят **историю диалога**,
-но через `search_fact` и `remember_fact` имеют доступ к долговременным фактам пользователя (RAG).
+Agents "have no access to the user context". Precisely: they do not see the **dialog history** or the notes; a skill declared
+with `facts = true` can reach long-term facts through `search_fact` and `remember_fact`.
 
-## Конфигурация (`$config$/config.toml`)
+## Configuration (`$config$/config.toml`)
 
-| Секция | Ключи (по умолчанию) |
+| Section | Keys (defaults) |
 |---|---|
 | `server` | `port = 7878` |
-| `execution` | `max_retries = 3` (подряд), `max_total_errors = 6`, `max_iterations = 5` (оркестратор), `skill_max_iterations = 8`, `max_identical_calls = 3`, `preserve_messages = 2` (**зарезервировано**) |
-| `runtime` | `instruction_limit = 5_000_000` (на деле лимит итераций циклов Boa) |
-| `llm` | промпты (`system`, `assist`, `skill`, `control`, `compress` — **не используется**), температуры, провайдеры `completions` и `embeddings` |
-| `context` | `fact_similarity = 0.3` (косинус), `fact_margin = 0.12`, `hybrid_search = true`, `dedup_similarity = 0.92`, `search_limit = 8`, `facts_max_chars = 800`, `dialog_map_turns = 30`, `dialog_map_chars = 160` |
+| `execution` | `max_retries = 3` (consecutive), `max_total_errors = 6`, `max_iterations = 5` (orchestrator), `skill_max_iterations = 8`, `max_identical_calls = 3`, `max_tokens_per_turn = 0` (local token count, 0 = unlimited), `sudo_cache_secs = 300`, `preserve_pairs = 1`, `script_confirm = "auto"` (`"always"` also confirms read-only scripts), `script_timeout_secs = 120` |
+| `runtime` | `instruction_limit = 5_000_000` (in fact a Boa loop-iteration limit) |
+| `llm` | prompts (`system`, `assist`, `skill`, `control`, `compress`), temperatures, `fallback_model` (empty = none), providers `completions` and `embeddings` |
+| `context` | `fact_similarity = 0.3` (cosine), `fact_margin = 0.12`, `hybrid_search = true`, `dedup_similarity = 0.92`, `search_limit = 8`, `facts_max_chars = 800`, `dialog_map_turns = 30`, `dialog_map_chars = 160`, `summary_every_turns = 10` (0 = off), `summary_max_chars = 1200` |
 
-Модели по умолчанию: `qwen/qwen3-coder-next` (completions) и `perplexity/pplx-embed-v1-0.6b` (embeddings) через OpenAI-совместимый `routerai.ru`.
+Default models: `qwen/qwen3-coder-next` (completions) and `perplexity/pplx-embed-v1-0.6b` (embeddings) via the OpenAI-compatible `routerai.ru`.
 
-> Конфиг читается с диска, и промпты по умолчанию записываются в `config.toml` при первом запуске. Изменённые в коде промпты
-> (`assist`, `skill`, `control`) применятся только после удаления старых значений из вашего `config.toml` (или всего файла).
-> Новые числовые параметры подхватываются сами (`#[serde(default)]`), устаревшие ключи `translate_*` и `normalize_*` игнорируются.
+> The config is read from disk and the default prompts are written to `config.toml` on first start. A prompt that was changed in
+> code (`assist`, `skill`, `control`; v0.29 added the Notes, `ask_user` and `finalize` rules) is applied only after the old
+> value is removed from your `config.toml` (or the whole file). New numeric options are picked up automatically (`#[serde(default)]`);
+> obsolete keys (`translate_*`, `normalize_*`) are ignored.

@@ -6454,7 +6454,7 @@ dependencies = [
 
 [[package]]
 name = "osy"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "anylm",
  "atoman 0.15.1",
@@ -7766,9 +7766,9 @@ dependencies = [
 
 [[package]]
 name = "rigging"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "701d9e2cee69444ce3704c4d81a9e8edaab28488d837e84c18792c8648057400"
+checksum = "9d074d190500210350ff767188942900e6f499a9fd81714589da755fe140d8e1"
 dependencies = [
  "adot-tree-sitter-toml",
  "arc-swap",

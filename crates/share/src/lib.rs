@@ -15,14 +15,14 @@
 
 pub mod macros;
 
-pub mod agent_metadata;
-pub use agent_metadata::*;
-
 pub mod session_id;
 pub use session_id::*;
 
-pub mod meta;
-pub use meta::{SessionInfo, SessionMetadata, UserMetadata};
+pub mod user_metadata;
+pub use user_metadata::{SessionInfo, SessionMetadata, UserMetadata};
+
+pub mod agent_metadata;
+pub use agent_metadata::*;
 
 pub mod skill;
 pub use skill::*;
@@ -32,6 +32,9 @@ pub use fact::*;
 
 pub mod rule;
 pub use rule::*;
+
+pub mod note;
+pub use note::*;
 
 pub mod event;
 pub use event::*;

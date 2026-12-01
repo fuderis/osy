@@ -1,129 +1,66 @@
-# Notes: рабочие заметки ИИ в пределах сессии
+# Notes: the model's working scratchpad within a session
 
-## Зачем
+**Status: implemented** (v0.29). Code: `crates/share/src/note.rs`, `src/builtin/apply_notes.rs`, `src/user/session.rs`, `src/handlers/{query,sessions}.rs`.
+This document is the design with the decisions that were taken.
 
-Контекст оркестратора = последняя пара + карта диалога (по 160 символов на сторону).
-Всё, что было уточнено на третьем ходу («формат вывода — таблицы», «работаем в ветке `feat/x`», «выбран вариант B»),
-к десятому ходу из контекста исчезает. `read_history` помогает, но модель должна сама догадаться, что нужно искать.
+## Why
 
-**Notes — короткий блэкнот модели для самой себя**: она сама записывает важные детали и сама их удаляет.
-Заметки всегда на виду, занимают десятки токенов и живут ровно столько, сколько сессия.
+The orchestrator's context is the last pair plus the dialog map (160 characters per side). Whatever was clarified on turn 3
+("output format: tables", "we work on branch `feat/x`", "option B chosen") is gone from the context by turn 10. `read_history` helps,
+but the model has to guess that it must look.
 
-## Место среди механизмов памяти
+**Notes are a short scratchpad that the model keeps for itself**: it writes down important details and deletes them when outdated.
+They are always visible, cost tens of tokens and live exactly as long as the session.
+
+## Place among the memory mechanisms
 
 | | Rules | Facts | **Notes** |
 |---|---|---|---|
-| Автор | пользователь | модель / пользователь | **модель** |
-| Область | user или session | user (между сессиями) | **session** |
-| Попадание в контекст | всегда | по запросу (RAG) | **всегда** |
-| Размер | неограничен | неограничен | **≤ 12 строк × 240 символов** |
-| Назначение | «как себя вести» | «что знаю о пользователе» | **«что я решил и уточнил в этой работе»** |
-| Жизнь | пока не удалят | пока не удалят | **до `clear` / удаления сессии** |
+| Author | the user | the model / the user | **the model** |
+| Scope | user or session | user (across sessions) | **session** |
+| In the context | always | on demand (RAG) | **always** |
+| Size | unlimited | unlimited | **≤ 12 lines × 240 characters** |
+| Purpose | "how to behave" | "what I know about the user" | **"what I decided and clarified in this work"** |
+| Lifetime | until deleted | until deleted | **until `clear` / session removal** |
 
-Правило выбора для модели: *о пользователе навсегда* → fact; *для этой беседы* → note; *как себя вести* → rule (создаёт только пользователь).
+Rule of choice for the model: *about the user, forever* → fact; *for this conversation* → note; *how to behave* → rule (only the user creates rules).
 
-## Модель данных
+## Data model
 
-Один ключ в таблице сессии (рядом с `Metadata` и `Message(i)`): одно чтение за итерацию, без отдельной таблицы.
+One key in the session table (next to `Metadata`, `Message(i)`): one read per iteration, no extra table.
 
 ```rust
 // crates/share/src/note.rs
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SessionNote {
-    pub id: u16,                       // короткий ID (в промпте дёшево)
-    pub text: String,
-    pub created_at: DateTime<Utc>,
-}
+pub struct SessionNote  { pub id: u16, pub text: String, pub created_at: DateTime<Utc> }
+pub struct SessionNotes { pub next_id: u16 /* IDs are never reused */, pub items: Vec<SessionNote> }
+pub const NOTES_MAX: usize = 12;
+pub const NOTE_MAX_CHARS: usize = 240;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SessionNotes {
-    pub next_id: u16,                  // счётчик: ID не переиспользуются
-    pub items: Vec<SessionNote>,
-}
+// the pure logic (unit-tested): drop by ID, then add; empty and duplicate notes are skipped
+impl SessionNotes { fn apply(&mut self, add: Vec<String>, drop: &[u64]) -> NotesOutcome; fn report(..); fn prompt_block(..) }
 ```
+
+`Session` gets `load_notes`, `apply_notes`, `remove_note`, `clear_notes`, `notes_prompt` and the storage key `Key::Notes`.
+Note text is truncated by characters but **not** passed through `strip_markdown` (it would eat `_`, `*` and backticks in paths).
+
+## Tool: one, batched
 
 ```rust
-// user/session.rs
-pub enum Key { Metadata, Message(usize), Notes }   // + Notes
-const NOTES_MAX: usize = 12;
-const NOTE_MAX_CHARS: usize = 240;
-```
-
-## Tool: один, пакетный
-
-Один tool вместо трёх экономит токены на схемах и сводит работу с заметками к одному вызову.
-
-```rust
-// skills/notes.rs
-pub fn tools_list() -> Vec<Tool> {
-    vec![Tool::typed::<NotesAction>(
-        "notes",
-        "Private scratchpad for THIS session. Save short details you will need in later turns \
-         and that are not in the last exchange: clarified requirements, decisions, paths, IDs, \
-         partial results. One line per note. Drop outdated notes. \
-         Long-term facts about the user go to remember_fact instead.",
-    )]
-}
-
-#[derive(Deserialize, Schema)]
-pub struct NotesAction {
-    /// New notes, one short line each.
-    #[serde(default)]
-    pub add: Vec<String>,
-    /// IDs of notes to delete.
-    #[serde(default)]
-    pub drop: Vec<u16>,
+// src/builtin/apply_notes.rs
+pub struct ApplyNotes {
+    pub add:  Vec<String>,  // new notes, one short line each
+    pub drop: Vec<u64>,     // IDs of notes to delete
 }
 ```
 
-> Разрешить несколько вызовов в одном ответе (вызовы из одного стрима обрабатываются последовательно).
+One tool instead of three saves tokens on schemas and makes working with notes a single call. Several calls in one answer run in order.
+Overflow is **an answer for the model, not an error**: `Notes full (12): added N. Drop outdated ones, then add the rest.`
+The model decides what is outdated: the same "error as an observation" principle as in [self-healing.md](self-healing.md).
 
-Логика на стороне сессии (эскиз, не компилировался):
+## Wiring
 
-```rust
-impl Session {
-    pub async fn load_notes(&self) -> Result<SessionNotes> {
-        let table = self.kv_db.open_table(&str!(self.id)).await?;
-        Ok(table.read::<_, SessionNotes>(Key::Notes).await?.unwrap_or_default())
-    }
-
-    pub async fn apply_notes(&self, add: Vec<String>, drop: Vec<u16>) -> Result<String> {
-        let mut n = self.load_notes().await?;
-        let before = n.items.len();
-        n.items.retain(|x| !drop.contains(&x.id));
-        let dropped = before - n.items.len();
-
-        let (mut added, mut full) = (0, false);
-        for text in add {
-            // не utils::truncate_inline: strip_markdown съест `_`, `*` и обратные кавычки в путях
-            let text: String = text.trim().chars().take(NOTE_MAX_CHARS).collect();
-            if text.is_empty() || n.items.iter().any(|x| x.text == text) { continue; }
-            if n.items.len() >= NOTES_MAX { full = true; break; }
-            n.next_id += 1;
-            n.items.push(SessionNote { id: n.next_id, text, created_at: Utc::now() });
-            added += 1;
-        }
-
-        let table = self.kv_db.open_table(&str!(self.id)).await?;
-        table.write(Key::Notes, n.clone()).await?;
-        table.flush().await?;
-
-        Ok(if full {
-            format!("Notes full ({NOTES_MAX}): added {added}. Drop outdated ones, then add the rest.")
-        } else {
-            format!("Notes: +{added} -{dropped} ({}/{NOTES_MAX})", n.items.len())
-        })
-    }
-}
-```
-
-Переполнение — **ответ модели, а не ошибка**: модель сама решает, что устарело. Это тот же принцип «ошибка как наблюдение» из [self-healing.md](self-healing.md).
-
-## Подключение к обработке запроса
-
-1. **`Manager::gen_basic_tools`**: добавить `notes::tools_list()` в `tools` оркестратора. В `skill_tools` не добавлять:
-   skills изолированы, нужную деталь оркестратор передаёт в `query`.
-2. **`handle_query`, шаг 1**: `session.load_notes()` → блок в `system_body` (после rules, перед facts):
+1. `Manager::gen_basic_tools` takes `apply_notes` from the `builtin!` registry with `Access::Main`: orchestrator only. Skills are isolated: the orchestrator passes the detail in `query`.
+2. `handle_query`, step 1: `session.notes_prompt()` becomes a block in the **volatile tail** (time, notes, facts), after the cacheable head:
 
    ```
    YOUR SESSION NOTES (written by you; keep short, drop outdated):
@@ -131,23 +68,18 @@ impl Session {
      [4] repo ~/dev/osy, branch feat/notes
    ```
 
-   Пустой список — блок не добавляется (ноль токенов).
-3. **Стрим планирования**: новая ветка `"notes"` рядом с `remember_fact`; результат — в `memory_results` как «Memory Operation Result».
-4. **Тихие операции.** Запись заметки не должна запускать control-итерацию (лишний LLM-вызов с полным контекстом).
-   Заметки и `remember_fact` помечаются как *silent*: если в шаге были только silent-операции и модель уже выдала текст,
-   запрос завершается без рекурсии. Если текста нет, как сейчас, идёт control-итерация.
-   Эта правка дешёвая и сама по себе экономит вызов на каждом «запомни».
-5. **Жизненный цикл.**
-   - `Session::clear` очищает `Key::Notes`.
-   - `Session::duplicate` копирует заметки.
-   - `finish` для `uid = 0` стирает вместе с сессией.
-6. **API и CLI.** По образцу rules: `/sessions/{sid}/notes/{list,remove,clear}`; в чате `/notes list|remove <id>|clear`.
-   Пользователь видит и может править заметки: прозрачность важна, потому что это скрытый от диалога канал.
-   Расширение: `/notes promote <id>` превращает заметку в факт.
+   An empty notebook adds nothing (zero tokens).
+3. The planning stream has a `"notes"` branch next to `remember_fact`; the result goes to `memory_results` ("Memory Operation Result").
+4. **Silent operations.** A successful note write does not start a control round (a pointless full-context LLM call): if the step had only
+   silent operations and the model already produced text, the request ends. An overflow is not silent (the model must react).
+5. **Lifecycle.** `Session::clear` empties the notes; `duplicate` copies them; `finish` for `uid = 0` erases them with the session.
+6. **API and CLI.** `/sessions/{sid}/notes/{list,remove,clear}`; in chat `/notes list | remove <id> | promote <id> | clear`.
+   The user sees and edits the notes: transparency matters because this channel is hidden from the dialog.
+   `/notes promote <id>` turns a note into a long-term fact (and removes the note).
 
-## Промпт
+## Prompt
 
-В `ASSISTANT_PROMPT` добавить (~60 токенов, один раз):
+`ASSISTANT_PROMPT` (section 4, about 60 tokens, once):
 
 ```
 Notes: a private scratchpad for this session, shown below on every turn.
@@ -155,30 +87,32 @@ Add a note when the user clarifies a requirement or you make a decision that lat
 One line per note. Remove outdated notes. Do not duplicate facts or rules.
 ```
 
-## Бюджет токенов
+The tool description carries the same guidance, so it also reaches installations whose `config.toml` keeps an older prompt.
 
-12 × ~25 токенов ≈ 300 токенов в худшем случае, типично 3–5 заметок ≈ 100 токенов. Блок пуст, пока модель ничего не записала.
-Для сравнения: расширение карты диалога с 160 до 400 символов на сторону стоит больше и менее точно.
+## Token budget
 
-## Что решено не делать
+12 × ~25 tokens ≈ 300 tokens in the worst case, typically 3-5 notes ≈ 100 tokens. The block is empty until the model writes something.
+For comparison, widening the dialog map from 160 to 400 characters per side costs more and is less precise.
 
-| Вариант | Почему нет |
+## Decided against
+
+| Option | Why not |
 |---|---|
-| Заметки в `Messages` как обычные сообщения | Вернётся проблема контекстного шума и они уйдут за границу «последней пары» |
-| Заметки в таблице фактов (RAG) | Нужны всегда, а не по сходству; лишние эмбеддинги |
-| Свободный markdown-файл блокнота | Неограниченный рост, нет лимитов и ID для точечного удаления |
-| Доступ skills к заметкам | Нарушает изоляцию; skill получает только `query` |
-| Автоматическая суммаризация вместо заметок | Лишний LLM-вызов, потеря контроля над тем, что важно |
+| Notes in `Messages` as ordinary messages | The context-noise problem returns and they drift out of the "last pair" |
+| Notes in the facts table (RAG) | They are needed always, not by similarity; extra embeddings |
+| A free-form markdown notebook file | Unbounded growth, no limits and no IDs for targeted removal |
+| Skills reading the notes | Breaks isolation; a skill gets only `query` |
+| Automatic summarization instead of notes | Hands control of what matters to a summarizer. (A rolling summary of *old turns* exists in addition: [memory.md](memory.md)) |
 
-## Критерии приёмки
+## Acceptance criteria
 
-1. Уточнение на ходу 2 («ответы только в таблицах») соблюдается на ходу 12, когда в карте диалога оно уже обрезано.
-2. Запись заметки вместе с ответом: **1** LLM-вызов на ход.
-3. 13-я заметка возвращает модели «Notes full», а не ошибку; после `drop` добавление проходит.
-4. `/notes clear` и `/clear` очищают блок; `clone` сессии сохраняет заметки.
-5. Skills не получают заметки (проверяется дампом контекста skill).
+1. A clarification on turn 2 ("answers only in tables") is still honoured on turn 12, when the dialog map has already cut it. *(needs a live run)*
+2. Writing a note together with the answer costs **1** LLM call per turn.
+3. The 13th note returns "Notes full" to the model instead of an error; after `drop` the add goes through. *(unit-tested in `note.rs`)*
+4. `/notes clear` and `/clear` empty the block; `clone` keeps the notes.
+5. Skills do not get the notes (check with a dump of the skill context). *(by construction: `skill_tools` has no `notes`, the block is built in `handle_query` only)*
 
-## Открытые вопросы
+## Open questions
 
-- Нужен ли TTL (автоудаление заметок старше N ходов)? Начать без него: лимит 12 уже защищает от разрастания.
-- Нужен ли `pinned` (не вытеснять)? Пока нет: вытеснения нет, есть только явный `drop`.
+- A TTL (auto-delete notes older than N turns)? Start without it: the limit of 12 already prevents growth.
+- A `pinned` flag? Not now: there is no eviction, only an explicit `drop`.

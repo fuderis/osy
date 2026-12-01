@@ -129,7 +129,7 @@ pub async fn handle_user_facts_set(uid: Paths<u64>, query: Json<SetQuery>) -> Re
 
     // save fact in DB
     // the user decides explicitly, so near-duplicates are allowed (exact duplicates are still skipped)
-    match user.save_fact(text, None, false).await {
+    match user.save_fact(text, Vec::new(), None, false).await {
         Ok(_) => Response::ok().text("Fact saved successfully"),
         Err(e) => {
             error!("Failed to set fact for user {}: {e}", *uid);

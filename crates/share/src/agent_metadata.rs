@@ -5,7 +5,7 @@ use rigging::PkgMeta;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-static AGENT_METADATA: State<AgentMeta> = State::new(|| Default::default());
+static AGENT_METADATA: State<AgentMeta> = State::default();
 
 /// Agent metadata.
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]

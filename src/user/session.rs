@@ -1,9 +1,12 @@
 use super::*;
 use crate::prelude::*;
 
-use anylm::api::{Message, Messages};
+use anylm::{
+    api::{Message, Messages},
+    completions::{Chunk, Completions},
+};
 use cistern::{Storage, gen_id};
-use osy_share::{SessionId, SessionInfo, SessionMetadata, UserRule};
+use osy_share::{SessionId, SessionInfo, SessionMetadata, SessionNotes, UserRule};
 
 pub type SharedSession = Arc<Mutex<Session>>;
 pub type MessagePair = (Message, Message);
@@ -16,6 +19,27 @@ pub enum Key {
     Metadata,
     /// Original message pair (`User -> Assistant`) at turn index.
     Message(usize),
+    /// The model's working notes (see `SessionNotes`).
+    Notes,
+    /// Rolling summary of the turns that left the dialog map.
+    Summary,
+}
+
+/// Rolling summary of the oldest turns.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// The summary covers turns `0..upto`.
+    pub upto: usize,
+    pub text: String,
+}
+
+/// Input of one summarization run.
+struct CompressJob {
+    epoch: u64,
+    /// Turns `0..to` will be covered after the run.
+    to: usize,
+    previous: String,
+    lines: Vec<String>,
 }
 
 /// User session manager.
@@ -32,6 +56,12 @@ pub struct Session {
     pub metadata: SessionMetadata,
     /// Rendered dialog map lines (lazy cache: `(max_chars, lines)`, one line per turn pair).
     dialog_lines: Option<(usize, Vec<String>)>,
+    /// Rolling summary of the turns that left the dialog map.
+    summary: Option<SessionSummary>,
+    /// A summarization run is in progress.
+    compressing: bool,
+    /// Incremented by `clear`: a summarization that started before it must not be stored.
+    epoch: u64,
 }
 
 impl Session {
@@ -101,6 +131,12 @@ impl Session {
                 }
             };
 
+            let summary = table
+                .read::<_, SessionSummary>(Key::Summary)
+                .await
+                .ok()
+                .flatten();
+
             let this = Arc::new(Mutex::new(Self {
                 id: sid,
                 info: info.clone(),
@@ -108,6 +144,9 @@ impl Session {
                 user_id: uid,
                 metadata,
                 dialog_lines: None,
+                summary,
+                compressing: false,
+                epoch: 0,
             }));
 
             user.sessions.insert(sid, this.clone());
@@ -300,14 +339,21 @@ impl Session {
         Ok(messages)
     }
 
-    /// Builds a compact dialog map: the latest `max_turns` turns, each side truncated to `max_chars`.
+    /// Builds a compact dialog map: up to `max_turns` turns excluding the latest `preserve`
+    /// pairs, each side truncated to `max_chars`.
     ///
     /// Lines are cached in memory (the database is read once per session activation, then the cache
     /// is extended by `write_messages`). Older turns stay reachable through `read_history`.
-    #[log(sid = %self.id, max_chars = max_chars)]
-    pub async fn dialog_map(&mut self, max_chars: usize, max_turns: usize) -> Result<String> {
+    #[log(sid = %self.id, max_chars, exclude_pairs)]
+    pub async fn dialog_map(
+        &mut self,
+        max_chars: usize,
+        max_turns: usize,
+        exclude_pairs: usize,
+    ) -> Result<String> {
         let count = self.metadata.message_count;
-        if count == 0 {
+        let available_end = count.saturating_sub(exclude_pairs);
+        if available_end == 0 {
             return Ok(String::new());
         }
 
@@ -335,13 +381,30 @@ impl Session {
             .as_ref()
             .map(|(_, l)| l.as_slice())
             .unwrap_or(&[]);
-        let start = count.saturating_sub(max_turns.max(1));
+        let start = available_end.saturating_sub(max_turns.max(1));
 
         let mut out = String::from("Dialog map ([ID] User -> Assistant):\n");
         if start > 0 {
-            out.push_str(&format!("(turns 0..{} omitted)\n", start - 1));
+            match &self.summary {
+                Some(summary) if summary.upto > 0 && !summary.text.trim().is_empty() => {
+                    let effective_upto = summary.upto.min(available_end);
+                    out.push_str(&format!(
+                        "Summary of turns 0..{}:\n{}\n",
+                        effective_upto - 1,
+                        summary.text.trim()
+                    ));
+                    if effective_upto < start {
+                        out.push_str(&format!(
+                            "(turns {}..{} omitted)\n",
+                            effective_upto,
+                            start - 1
+                        ));
+                    }
+                }
+                _ => out.push_str(&format!("(turns 0..{} omitted)\n", start - 1)),
+            }
         }
-        for line in lines.iter().skip(start).filter(|l| !l.is_empty()) {
+        for line in lines[start..available_end].iter().filter(|l| !l.is_empty()) {
             out.push_str(line);
             out.push('\n');
         }
@@ -404,9 +467,14 @@ impl Session {
             ..Default::default()
         };
         self.dialog_lines = None;
+        self.summary = None;
+        self.epoch += 1;
 
         table.write(Key::Metadata, self.metadata.clone()).await?;
+        table.write(Key::Summary, SessionSummary::default()).await?;
         table.flush().await?;
+
+        self.clear_notes().await?;
 
         info!("[Session] Message history has been cleared.");
 
@@ -501,6 +569,194 @@ impl Session {
 }
 
 impl Session {
+    /// Loads the model's notes (empty if there are none).
+    pub async fn load_notes(&self) -> Result<SessionNotes> {
+        let table_name = str!(self.id);
+        let table = self.kv_db.open_table(&table_name).await?;
+
+        Ok(table
+            .read::<_, SessionNotes>(Key::Notes)
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn save_notes(&self, notes: SessionNotes) -> Result<()> {
+        let table_name = str!(self.id);
+        let table = self.kv_db.open_table(&table_name).await?;
+
+        table.write(Key::Notes, notes).await?;
+        table.flush().await?;
+        Ok(())
+    }
+
+    /// Applies the model's `notes` call. Returns the text for the model and whether the notebook
+    /// overflowed (overflow is an answer for the model, not an error).
+    pub async fn apply_notes(&self, add: Vec<String>, drop: &[u64]) -> Result<(String, bool)> {
+        let mut notes = self.load_notes().await?;
+        let outcome = notes.apply(add, drop);
+        let text = notes.report(outcome);
+
+        self.save_notes(notes).await?;
+        Ok((text, outcome.full))
+    }
+
+    /// Removes one note by ID (for the user's `/notes remove`).
+    pub async fn remove_note(&self, id: u16) -> Result<bool> {
+        let mut notes = self.load_notes().await?;
+        let before = notes.items.len();
+        notes.items.retain(|n| n.id != id);
+
+        if notes.items.len() == before {
+            return Ok(false);
+        }
+        self.save_notes(notes).await?;
+        Ok(true)
+    }
+
+    /// Removes all notes (IDs are still not reused).
+    pub async fn clear_notes(&self) -> Result<()> {
+        let mut notes = self.load_notes().await?;
+        notes.items.clear();
+        self.save_notes(notes).await
+    }
+
+    /// The prompt block with the notes (empty string if there are none).
+    pub async fn notes_prompt(&self) -> Result<String> {
+        Ok(self.load_notes().await?.prompt_block())
+    }
+}
+
+impl Session {
+    /// Starts a background summarization of the old turns (see [`Session::compress_history`]).
+    pub fn spawn_compression(shared: &SharedSession) {
+        if Config::get().context.summary_every_turns == 0 {
+            return;
+        }
+
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = Session::compress_history(shared).await {
+                warn!("[Summary] Failed to summarize old turns: {e}");
+            }
+        });
+    }
+
+    /// Folds the turns that left the dialog map into the rolling summary.
+    ///
+    /// Runs when `summary_every_turns` new turns have dropped out of the map. The session lock is
+    /// NOT held during the LLM call.
+    pub async fn compress_history(shared: SharedSession) -> Result<()> {
+        let Some(job) = Self::start_compression(&shared).await? else {
+            return Ok(());
+        };
+
+        let result = Self::summarize(&job).await;
+
+        let mut guard = shared.lock().await;
+        guard.compressing = false;
+
+        let text = result?;
+        if guard.epoch != job.epoch {
+            // the history was cleared while we were working
+            return Ok(());
+        }
+        guard
+            .store_summary(SessionSummary { upto: job.to, text })
+            .await
+    }
+
+    /// Decides whether a summarization is needed and collects its input.
+    async fn start_compression(shared: &SharedSession) -> Result<Option<CompressJob>> {
+        let ctx = &Config::get().context;
+        let mut guard = shared.lock().await;
+
+        if guard.compressing || ctx.summary_every_turns == 0 {
+            return Ok(None);
+        }
+
+        let count = guard.metadata.message_count;
+        let to = count.saturating_sub(ctx.dialog_map_turns.max(1));
+        let from = guard.summary.as_ref().map(|s| s.upto).unwrap_or(0);
+        if to < from + ctx.summary_every_turns {
+            return Ok(None);
+        }
+
+        let mut lines = Vec::with_capacity(to - from);
+        for index in from..to {
+            if let Some(pair) = guard.read_pair(index).await? {
+                lines.push(dialog_line(index, &pair, 400));
+            }
+        }
+
+        guard.compressing = true;
+        Ok(Some(CompressJob {
+            epoch: guard.epoch,
+            to,
+            previous: guard
+                .summary
+                .as_ref()
+                .map(|s| s.text.clone())
+                .unwrap_or_default(),
+            lines,
+        }))
+    }
+
+    /// One LLM call: merges the previous summary with the new turns.
+    async fn summarize(job: &CompressJob) -> Result<String> {
+        let cfg = Config::get();
+        let max_chars = cfg.context.summary_max_chars.max(200);
+
+        let mut prompt = String::new();
+        if !job.previous.trim().is_empty() {
+            prompt.push_str("Previous summary:\n");
+            prompt.push_str(job.previous.trim());
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str("New turns ([index] user -> assistant):\n");
+        prompt.push_str(&job.lines.join("\n"));
+        prompt.push_str(&format!(
+            "\n\nWrite the updated summary of the whole dialogue, at most {max_chars} characters."
+        ));
+
+        let messages = Messages::new()
+            .message(Message::system(vec![
+                cfg.llm.compress_prompt().to_owned().into(),
+            ]))
+            .message(Message::user(vec![prompt.into()]))
+            .wrap();
+
+        let mut stream = Completions::try_from(cfg.llm.compress_options())?
+            .send(messages)
+            .await?;
+
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            if let Chunk::Text(part) = chunk? {
+                text.push_str(&part);
+            }
+        }
+
+        let text: String = text.trim().chars().take(max_chars).collect();
+        if text.is_empty() {
+            return Err(Error::Custom("The model returned an empty summary.".into()).into());
+        }
+        Ok(text)
+    }
+
+    async fn store_summary(&mut self, summary: SessionSummary) -> Result<()> {
+        let table_name = str!(self.id);
+        let table = self.kv_db.open_table(&table_name).await?;
+
+        table.write(Key::Summary, summary.clone()).await?;
+        table.flush().await?;
+
+        self.summary = Some(summary);
+        info!("[Summary] Rolling summary updated.");
+        Ok(())
+    }
+}
+
+impl Session {
     /// Renames the session by updating its title in metadata.
     #[log(sid = %self.id)]
     pub async fn rename(&mut self, title: impl Into<String>) -> Result<()> {
@@ -548,6 +804,14 @@ impl Session {
         }
 
         dst_table.write(Key::Metadata, new_meta.clone()).await?;
+
+        // the model's notes and the rolling summary belong to the conversation: copy them too
+        if let Some(notes) = src_table.read::<_, SessionNotes>(Key::Notes).await? {
+            dst_table.write(Key::Notes, notes).await?;
+        }
+        if let Some(summary) = &self.summary {
+            dst_table.write(Key::Summary, summary.clone()).await?;
+        }
         dst_table.flush().await?;
 
         let src_rules_table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
@@ -567,6 +831,9 @@ impl Session {
             user_id: self.user_id,
             metadata: new_meta,
             dialog_lines: None,
+            summary: self.summary.clone(),
+            compressing: false,
+            epoch: 0,
         }));
 
         let user = self.user().await?;

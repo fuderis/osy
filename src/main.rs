@@ -24,7 +24,7 @@ pub mod user;
 
 pub mod commands;
 pub mod handlers;
-pub mod skills;
+pub mod tools;
 
 use manager::Manager;
 use pearce::Server;
@@ -110,6 +110,15 @@ async fn main() -> Result<()> {
                     .await
                 },
             )
+            //    FACTS
+            .cmd(
+                "facts eval {file} -u|--uid=1 -d|--debug=false",
+                "Measures fact search quality on a JSONL file of {\"query\", \"expect\"} cases.",
+                |ctx| async move {
+                    cmds::handle_facts_eval(ctx.get("file")?, ctx.get("uid")?, ctx.get("debug")?)
+                        .await
+                },
+            )
             //    TRACING
             .cmd(
                 "trace -u|--uid= -n|--new=true",
@@ -187,7 +196,10 @@ async fn serve(_: CommandContext) -> Result<()> {
         .post("/users/{uid}/facts/clear", hands::handle_user_facts_clear)
         .post("/users/{uid}/facts/search", hands::handle_user_facts_search)
         .post("/users/{uid}/facts/probe", hands::handle_user_facts_probe)
-        .post("/users/{uid}/facts/reindex", hands::handle_user_facts_reindex)
+        .post(
+            "/users/{uid}/facts/reindex",
+            hands::handle_user_facts_reindex,
+        )
         .post("/users/{uid}/rules/list", hands::handle_user_rules_list)
         .post("/users/{uid}/rules/set", hands::handle_user_rules_set)
         .post("/users/{uid}/rules/remove", hands::handle_user_rules_remove)
@@ -212,6 +224,18 @@ async fn serve(_: CommandContext) -> Result<()> {
         .post(
             "/sessions/{sid}/rules/clear",
             hands::handle_session_rules_clear,
+        )
+        .post(
+            "/sessions/{sid}/notes/list",
+            hands::handle_session_notes_list,
+        )
+        .post(
+            "/sessions/{sid}/notes/remove",
+            hands::handle_session_notes_remove,
+        )
+        .post(
+            "/sessions/{sid}/notes/clear",
+            hands::handle_session_notes_clear,
         )
         //      QUERIES
         .post(

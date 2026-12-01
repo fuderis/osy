@@ -153,14 +153,14 @@ pub async fn handle_health_config() -> Result<()> {
             Print::success("Config file opened in default editor.")
                 .margin_top(1)
                 .render()
-                .await?
+                .await?;
         }
 
         Err(e) => {
             Print::error(format!("Failed to open config: {e}"))
                 .margin_top(1)
                 .render()
-                .await?
+                .await?;
         }
     }
 

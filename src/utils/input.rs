@@ -1,8 +1,8 @@
 use crate::prelude::*;
 
 use osy_share::{
-    FactProbe, ListQuery, RemoveQuery, RenameQuery, SearchQuery, SessionId, SetQuery, UserFact,
-    UserRule,
+    FactProbe, ListQuery, RemoveQuery, RenameQuery, SearchQuery, SessionId, SessionNote, SetQuery,
+    UserFact, UserRule,
 };
 use rigging::{Stylize, style::Align};
 
@@ -31,8 +31,9 @@ pub async fn render_msg(msg: impl Into<String>) -> Result<()> {
             ctx.finish();
         })
         .render()
-        .await
-        .map_err(|e| e.into())
+        .await?;
+
+    Ok(())
 }
 
 /// Generic helper to perform POST requests and handle HTTP/network errors consistently.
@@ -76,7 +77,7 @@ pub async fn render_input(
         let base_url = base_url.clone();
 
         // capture multiline user input from interactive terminal widget
-        let user_query = super::input_widget()
+        let Some(user_query) = super::input_widget()
             .placeholder("Enter instructions...".with(alt_color))
             .title(" Prompt ".bold().with(brand_color), Align::TopLeft)
             .title(
@@ -93,7 +94,10 @@ pub async fn render_input(
             .max_height(super::INPUT_MAX_HEIGHT)
             .multiline(true)
             .render()
-            .await?;
+            .await?
+        else {
+            continue;
+        };
 
         let trimmed = user_query.trim();
         if trimmed.is_empty() {
@@ -140,27 +144,34 @@ pub async fn render_input(
 
                 "help" => {
                     let cmds = [
-                        ("help", "Show this help message"),
-                        ("new", "Start a new clear session"),
-                        ("clear", "Clear remote chat history"),
-                        ("clone", "Clone the current session"),
-                        ("rename <name>", "Rename current session"),
-                        ("remove", "Remove/delete current session"),
-                        ("facts list [count]", "List stored facts"),
-                        ("facts add <fact>", "Save a new fact (alias: /remember)"),
-                        ("facts search <query>", "Search stored facts"),
-                        ("facts probe <query>", "Search with scores (tune thresholds)"),
-                        ("facts reindex", "Re-embed all facts (after model change)"),
-                        ("facts remove <id>", "Remove fact by ID (alias: /forget)"),
-                        ("facts clear", "Purge all facts"),
+                        ("help", "Show this help message."),
+                        ("new", "Start a new clear session."),
+                        ("clear", "Clear remote chat history."),
+                        ("clone", "Clone the current session."),
+                        ("rename <name>", "Rename current session."),
+                        ("remove", "Remove/delete current session."),
+                        ("facts list [count]", "List stored facts."),
+                        ("facts add <fact>", "Save a new fact (alias: /remember)."),
+                        ("facts search <query>", "Search stored facts."),
+                        (
+                            "facts probe <query>",
+                            "Search with scores (tune thresholds).",
+                        ),
+                        ("facts reindex", "Re-embed all facts (after model change)."),
+                        ("facts remove <id>", "Remove fact by ID (alias: /forget)."),
+                        ("facts clear", "Purge all facts."),
                         (
                             "rules list [-g] [count]",
-                            "List active rules (-g for global)",
+                            "List active rules (-g for global).",
                         ),
-                        ("rules set [-g] <rule>", "Set dynamic behavior rule"),
-                        ("rules remove [-g] <id>", "Remove specific rule by ID"),
-                        ("rules clear [-g]", "Clear defined rules"),
-                        ("exit", "Exit the application"),
+                        ("rules set [-g] <rule>", "Set dynamic behavior rule."),
+                        ("rules remove [-g] <id>", "Remove specific rule by ID."),
+                        ("rules clear [-g]", "Clear defined rules."),
+                        ("notes list", "Show the model's notes of this session."),
+                        ("notes remove <id>", "Remove a note by ID."),
+                        ("notes promote <id>", "Turn a note into a long-term fact."),
+                        ("notes clear", "Clear the session notes."),
+                        ("exit", "Exit the application."),
                     ];
 
                     let max_len = cmds.iter().map(|(c, _)| c.len()).max().unwrap_or(0) + 2;
@@ -218,7 +229,7 @@ pub async fn render_input(
                         continue;
                     }
 
-                    "set" | "add" | "remember" => {
+                    "set" | "add" => {
                         if payload.is_empty() {
                             render_msg("Usage: /facts set <text>").await?;
                             continue;
@@ -247,7 +258,7 @@ pub async fn render_input(
                         continue;
                     }
 
-                    "remove" | "delete" | "forgot" => {
+                    "remove" | "delete" => {
                         let fact_id: u64 = match payload.trim().parse() {
                             Ok(id) => id,
                             Err(_) => {
@@ -510,6 +521,109 @@ pub async fn render_input(
                             continue;
                         }
                     }
+                }
+
+                // the model's session notes (transparent: the user sees and edits them)
+                "notes" | "note" => {
+                    let list_url = format!("{base_url}/sessions/{sid}/notes/list");
+
+                    let msg = match sub_cmd.as_str() {
+                        "list" | "" => match send_post::<()>(client, &list_url, None).await {
+                            Ok(res) => match res.json::<Vec<SessionNote>>().await {
+                                Ok(notes) if notes.is_empty() => {
+                                    "No notes in this session.".to_string()
+                                }
+                                Ok(notes) => format!(
+                                    "Session notes:\n{}",
+                                    notes
+                                        .iter()
+                                        .map(|n| format!("* [`{}`] {}", n.id, n.text))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                ),
+                                Err(e) => format!("Failed to parse JSON response: {e}"),
+                            },
+                            Err(err) => err,
+                        },
+
+                        "remove" | "delete" => match payload.trim().parse::<u64>() {
+                            Ok(note_id) => {
+                                let endpoint = format!("{base_url}/sessions/{sid}/notes/remove");
+                                match send_post(
+                                    client,
+                                    &endpoint,
+                                    Some(&RemoveQuery { id: note_id }),
+                                )
+                                .await
+                                {
+                                    Ok(_) => format!("Removed note `{note_id}`."),
+                                    Err(err) => err,
+                                }
+                            }
+                            Err(_) => "Usage: /notes remove <id>".to_string(),
+                        },
+
+                        // note -> long-term fact (and the note is removed)
+                        "promote" => match payload.trim().parse::<u16>() {
+                            Ok(note_id) => {
+                                let notes = match send_post::<()>(client, &list_url, None).await {
+                                    Ok(res) => {
+                                        res.json::<Vec<SessionNote>>().await.unwrap_or_default()
+                                    }
+                                    Err(err) => {
+                                        render_msg(err).await?;
+                                        continue;
+                                    }
+                                };
+
+                                match notes.into_iter().find(|n| n.id == note_id) {
+                                    None => format!("Note `{note_id}` not found."),
+                                    Some(note) => {
+                                        let fact_url =
+                                            format!("{base_url}/users/{}/facts/set", sid.user_id);
+                                        let query = SetQuery {
+                                            id: None,
+                                            text: note.text.clone(),
+                                        };
+
+                                        match send_post(client, &fact_url, Some(&query)).await {
+                                            Ok(_) => {
+                                                let remove_url = format!(
+                                                    "{base_url}/sessions/{sid}/notes/remove"
+                                                );
+                                                let _ = send_post(
+                                                    client,
+                                                    &remove_url,
+                                                    Some(&RemoveQuery { id: note_id as u64 }),
+                                                )
+                                                .await;
+                                                format!(
+                                                    "Note `{note_id}` saved as a fact: {}",
+                                                    truncate(&note.text, 40)
+                                                )
+                                            }
+                                            Err(err) => err,
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => "Usage: /notes promote <id>".to_string(),
+                        },
+
+                        "clear" | "clean" => {
+                            let endpoint = format!("{base_url}/sessions/{sid}/notes/clear");
+                            match send_post::<()>(client, &endpoint, None).await {
+                                Ok(_) => "Session notes cleared.".to_string(),
+                                Err(err) => err,
+                            }
+                        }
+
+                        _ => "Unknown notes subcommand. Available: list, remove, promote, clear"
+                            .to_string(),
+                    };
+
+                    render_msg(msg).await?;
+                    continue;
                 }
 
                 "new" => {

@@ -16,7 +16,7 @@
 [package]
 name = "osy"
 description = "AI-Powered Toolkit Kernel (Experimental)."
-version = "0.28.0"
+version = "0.29.0"
 edition = "2024"
 
 [workspace]
@@ -31,7 +31,7 @@ osy-skill.path = "crates/skill"
 tokio = { version = "1.54.1", features = ["full"] }
 atoman = { version = "0.15.1", features = ["full"] }
 macron = { version = "0.8.1", features = ["full"] }
-rigging = { version = "0.7.0", features = ["full"] }
+rigging = { version = "0.8.0", features = ["full"] }
 pearce = { version = "0.11.0", features = ["full"] }
 anylm = { version = "0.7.0", features = ["full"] }
 cistern = { version = "0.7.0", features = ["full"] }

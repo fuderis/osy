@@ -14,7 +14,9 @@ use cistern::{
     context::{ScoredRecord, SearchOptions},
     gen_id,
 };
-use osy_share::{SessionId, SessionMetadata, UserFact, UserMetadata, UserRule};
+use osy_share::{
+    SessionId, SessionMetadata, UserFact, UserMetadata, UserRule, embedding_text,
+};
 use tokio::sync::OnceCell;
 
 /// Result of saving a fact.
@@ -282,13 +284,15 @@ impl UserState {
 impl UserState {
     /// Retains new user fact.
     ///
-    /// Facts are embedded as written (no translation and no LLM rewriting). Nothing is ever deleted silently:
+    /// Facts are embedded as written, together with their optional `tags` (no translation and no
+    /// LLM rewriting). Nothing is ever deleted silently:
     /// * an exact duplicate (case/whitespace-insensitive) is a no-op;
     /// * `replaces` removes exactly that fact and writes the new one;
     /// * with `guard_similar`, near-duplicates are returned to the caller instead of being overwritten.
     pub async fn save_fact(
         &self,
         text: impl Into<String>,
+        tags: Vec<String>,
         replaces: Option<u64>,
         guard_similar: bool,
     ) -> Result<SaveFact> {
@@ -296,8 +300,10 @@ impl UserState {
         if text.is_empty() {
             return Err(Error::Custom("Fact text cannot be empty.".into()).into());
         }
+        let tags = utils::clean_tags(tags);
 
-        let embedding = utils::generate_embedding(&text, Search::Document).await?;
+        let embedding =
+            utils::generate_embedding(&embedding_text(&text, &tags), Search::Document).await?;
 
         // look for near-duplicates
         let table = self.rag_db.open_table(FACTS_TABLE_NAME).await?;
@@ -327,9 +333,8 @@ impl UserState {
         let fact_id = gen_id();
         let fact = UserFact {
             id: fact_id,
-            // kept for storage compatibility: the embedding is built from the original text
-            search_text: text.clone(),
             text,
+            tags,
             created_at: Utc::now(),
         };
 
@@ -408,8 +413,8 @@ impl UserState {
 
     /// Re-embeds ALL facts from their original text and atomically replaces the table content.
     ///
-    /// Needed after changing the embeddings model or the indexing algorithm (old facts were embedded
-    /// from an LLM-expanded English text). Nothing is written until all embeddings are ready.
+    /// Needed after changing the embeddings model or the indexing algorithm. Nothing is written
+    /// until all embeddings are ready.
     pub async fn reindex_facts(&self) -> Result<usize> {
         let facts = self.load_facts().await?;
         if facts.is_empty() {
@@ -417,9 +422,9 @@ impl UserState {
         }
 
         let mut items = Vec::with_capacity(facts.len());
-        for mut fact in facts {
-            let embedding = utils::generate_embedding(&fact.text, Search::Document).await?;
-            fact.search_text = fact.text.clone();
+        for fact in facts {
+            let embedding =
+                utils::generate_embedding(&fact.embedding_text(), Search::Document).await?;
             items.push((fact.id, embedding, fact));
         }
 

@@ -14,6 +14,10 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub prompt: String,
+    /// Give the skill's LLM the long-term memory tools (`remember_fact`, `search_fact`).
+    /// Off by default: the schemas cost tokens on every step and skills rarely need them.
+    #[serde(default)]
+    pub facts: bool,
 }
 
 impl Skill {
@@ -26,7 +30,14 @@ impl Skill {
             name: name.into(),
             description: description.into(),
             prompt: prompt.into(),
+            facts: false,
         }
+    }
+
+    /// Enables the fact tools for this skill (`#[skill(facts = true)]`).
+    pub fn with_facts(mut self, enabled: bool) -> Self {
+        self.facts = enabled;
+        self
     }
 }
 

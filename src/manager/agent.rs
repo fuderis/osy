@@ -10,7 +10,6 @@ use std::{
 };
 use tokio::{
     fs,
-    net::UnixStream,
     process::{Child, Command},
     sync::Mutex,
     time,
@@ -133,6 +132,7 @@ impl Agent {
         let name = &self.metadata.name;
         info!("[Manager] Trying to stop `{name}` agent...");
 
+        Manager::clear_tools_cache();
         if MANAGER.get().agents.remove(name).is_some() {
             info!("[Manager] Agent `{name}` stopped.");
             Manager::gen_doc().await;
@@ -146,14 +146,14 @@ impl Agent {
     /// Returns true if agent is outdated.
     #[log()]
     pub async fn check(&self, deep_check: bool) -> Result<bool> {
-        // check socket connection
-        let is_alive = time::timeout(
-            Duration::from_millis(500),
-            UnixStream::connect(&self.metadata.sock_path),
-        )
-        .await;
+        // check that the agent answers (an IPC ping works on every platform, unlike a raw Unix socket)
+        let client = Client::ipc(&self.metadata.sock_path.to_string_lossy());
+        let is_alive = matches!(
+            time::timeout(Duration::from_millis(500), client.get("/ping").send()).await,
+            Ok(Ok(response)) if response.status().is_success()
+        );
 
-        if is_alive.is_err() || is_alive.unwrap().is_err() {
+        if !is_alive {
             let name = &self.metadata.name;
             info!("[Manager] Agent `{name}` not responding...");
             return Ok(true);

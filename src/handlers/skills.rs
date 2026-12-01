@@ -1,13 +1,13 @@
 use crate::{
     Manager,
     prelude::*,
-    skills::{self, EvalAction, RememberFact, SearchFact},
-    user::{Session, UserState},
-    utils,
+    tools::{Builtin, Ctx},
+    user::Session,
+    utils::{self, Heal, Usage},
 };
 
 use anylm::{
-    api::{Content, Message, Messages, Tool, ToolCall},
+    api::{Content, Message, Messages, ToolCall},
     completions::{Chunk, Completions},
 };
 use osy_share::{Event, HandleQuery, SessionId, SessionInfo};
@@ -29,6 +29,7 @@ pub async fn handle_skill_query(
         let result = match Session::read(sid).await {
             Ok((session, _messages)) => {
                 let session_info = session.lock().await.info.clone();
+                let usage = Usage::new();
 
                 match handle_skill(
                     tx.clone(),
@@ -37,6 +38,7 @@ pub async fn handle_skill_query(
                     message.clone(),
                     current_path,
                     true,
+                    usage.clone(),
                 )
                 .await
                 {
@@ -52,6 +54,8 @@ pub async fn handle_skill_query(
                             error!("[handle_skill_query{{sid={sid}}}] Failed to write turn pair: {e}");
                             Err(e)
                         } else {
+                            Session::spawn_compression(&session);
+                            utils::send_usage(&tx, &usage).await;
                             let _ = tx.send(Event::Finish.into()).await;
                             Ok(())
                         }
@@ -78,6 +82,7 @@ pub async fn handle_skill(
     message: Message,
     current_path: Option<PathBuf>,
     stream_answer: bool,
+    usage: Usage,
 ) -> Result<String> {
     let Some(agent) = Manager::get_by_skill(skill_name).await else {
         return Err(
@@ -95,23 +100,13 @@ pub async fn handle_skill(
         .into());
     };
     let agent_skill_prompt = skill.prompt.trim().to_owned();
+    let skill_facts = skill.facts;
 
     // loading agent's list of tools and combining with skill basic tools
     let client = Client::ipc(&sock_path);
-    let mut tools = Manager::skill_basic_tools().await;
-    let agent_tools = client
-        .post(&format!("/skills/{skill_name}/tools"))
-        .header("Content-Type", "application/json")
-        .send()
-        .await
-        .map_err(|e| {
-            Error::Custom(format!(
-                "Failed to get the `{agent_name}` agent tools list: {e}"
-            ))
-        })?
-        .json::<Vec<Tool>>()
-        .await?;
-    tools.extend(agent_tools);
+    let mut tools = Manager::skill_basic_tools(skill_facts).await;
+    tools.extend(Manager::agent_tools(skill_name, &agent_name, &client).await?);
+    let tools_size = utils::tools_tokens(&tools);
 
     let msg = format!(
         "Handling `{agent_name}.{skill_name}` skill: \"{}...\"",
@@ -126,8 +121,10 @@ pub async fn handle_skill(
     tx.send(Event::Thinking(msg).into()).await.ok();
 
     let cfg = Config::get();
-    let provider_options = cfg.llm.skill_options();
+    let mut provider_options = cfg.llm.skill_options();
     let exec_options = &cfg.execution;
+    let token_limit = exec_options.max_tokens_per_turn;
+    let mut fallback_used = false;
 
     // assembling context messages with config skill prompt & agent skill prompt
     let agent_messages = {
@@ -184,12 +181,16 @@ pub async fn handle_skill(
         }
 
         // the last step is made without tools: the model reports what was done and what failed
-        let last_step = max_steps > 1 && steps + 1 >= max_steps;
+        let over_budget = usage.exceeded(token_limit);
+        let last_step = (max_steps > 1 && steps + 1 >= max_steps) || over_budget;
         if last_step && !final_step_announced {
             final_step_announced = true;
-            agent_messages.lock().await.add_user(vec![
-                "Step limit reached. Do not call tools anymore: report the result so far and clearly state what failed or is not done.".into(),
-            ]);
+            let notice = if over_budget {
+                "Token budget reached. Do not call tools anymore: report the result so far and clearly state what is not done."
+            } else {
+                "Step limit reached. Do not call tools anymore: report the result so far and clearly state what failed or is not done."
+            };
+            agent_messages.lock().await.add_user(vec![notice.into()]);
         }
 
         let mut tool_calls = vec![];
@@ -199,6 +200,10 @@ pub async fn handle_skill(
         if !last_step {
             completions = completions.tools(tools.clone());
         }
+
+        usage.add_prompt(
+            utils::messages_tokens(&agent_messages).await + if last_step { 0 } else { tools_size },
+        );
 
         match completions.send(agent_messages.clone()).await {
             Ok(mut stream) => {
@@ -226,32 +231,66 @@ pub async fn handle_skill(
                     }
                 }
 
+                usage.add_completion(
+                    utils::text_tokens(&text_response)
+                        + tool_calls
+                            .iter()
+                            .map(|c| {
+                                utils::text_tokens(&format!("{}{}", c.func.name, c.func.json_str))
+                            })
+                            .sum::<u64>(),
+                );
+
                 if let Some(err) = chunk_error {
                     retry_count += 1;
                     total_errors += 1;
-                    if retry_count < max_retries && total_errors <= max_total_errors {
-                        warn!(
-                            "Error reading stream from agent `{agent_name}`. Retrying ({retry_count}/{max_retries}): {err}"
-                        );
-                        tx.send(
-                            Event::Thinking(format!(
-                                "Stream error. Retrying {agent_name} agent execution..."
-                            ))
-                            .into(),
-                        )
-                        .await?;
+                    let err_text = err.to_string();
+                    match utils::heal(
+                        &err_text,
+                        retry_count,
+                        max_retries,
+                        total_errors,
+                        max_total_errors,
+                        fallback_used,
+                        &cfg,
+                        &provider_options,
+                    ) {
+                        Heal::Retry => {
+                            warn!(
+                                "Error reading stream from agent `{agent_name}`. Retrying ({retry_count}/{max_retries}): {err}"
+                            );
+                            tx.send(
+                                Event::Thinking(format!(
+                                    "Stream error. Retrying {agent_name} agent execution..."
+                                ))
+                                .into(),
+                            )
+                            .await?;
 
-                        agent_messages.lock().await.add_user(vec![
-                            format!("An error occurred during output generation: {err}. Please try again using tools.").into()
-                        ]);
+                            agent_messages.lock().await.add_user(vec![
+                                format!("An error occurred during output generation: {err}. Please try again using tools.").into()
+                            ]);
 
-                        utils::backoff(retry_count).await;
-                        continue;
-                    } else {
-                        return Err(Error::Custom(format!(
-                            "Agent `{agent_name}` failed after stream error: {err}"
-                        ))
-                        .into());
+                            utils::backoff(retry_count).await;
+                            continue;
+                        }
+                        Heal::Fallback(options) => {
+                            warn!("Switching `{agent_name}` to the fallback model: {err}");
+                            tx.send(
+                                Event::Thinking("Switching to the fallback model...".into()).into(),
+                            )
+                            .await?;
+                            fallback_used = true;
+                            provider_options = options;
+                            retry_count = 0;
+                            continue;
+                        }
+                        Heal::GiveUp => {
+                            return Err(Error::Custom(utils::give_up_message(&format!(
+                                "Agent `{agent_name}` failed after stream error: {err}"
+                            )))
+                            .into());
+                        }
                     }
                 }
 
@@ -286,29 +325,52 @@ pub async fn handle_skill(
             Err(e) => {
                 retry_count += 1;
                 total_errors += 1;
-                if retry_count < max_retries && total_errors <= max_total_errors {
-                    warn!(
-                        "Failed to send completions request for agent `{agent_name}` ({retry_count}/{max_retries}): {e}"
-                    );
-                    tx.send(
-                        Event::Thinking(format!(
-                            "Request error. Retrying {agent_name} agent execution..."
-                        ))
-                        .into(),
-                    )
-                    .await?;
+                match utils::heal(
+                    &e.to_string(),
+                    retry_count,
+                    max_retries,
+                    total_errors,
+                    max_total_errors,
+                    fallback_used,
+                    &cfg,
+                    &provider_options,
+                ) {
+                    Heal::Retry => {
+                        warn!(
+                            "Failed to send completions request for agent `{agent_name}` ({retry_count}/{max_retries}): {e}"
+                        );
+                        tx.send(
+                            Event::Thinking(format!(
+                                "Request error. Retrying {agent_name} agent execution..."
+                            ))
+                            .into(),
+                        )
+                        .await?;
 
-                    agent_messages.lock().await.add_user(vec![
-                        format!("Failed to process request due to error: {e}. Please attempt to execute the task again.").into()
-                    ]);
+                        agent_messages.lock().await.add_user(vec![
+                            format!("Failed to process request due to error: {e}. Please attempt to execute the task again.").into()
+                        ]);
 
-                    utils::backoff(retry_count).await;
-                    continue;
-                } else {
-                    return Err(Error::Custom(format!(
-                        "Agent `{agent_name}` failed sending completions request: {e}"
-                    ))
-                    .into());
+                        utils::backoff(retry_count).await;
+                        continue;
+                    }
+                    Heal::Fallback(options) => {
+                        warn!("Switching `{agent_name}` to the fallback model: {e}");
+                        tx.send(
+                            Event::Thinking("Switching to the fallback model...".into()).into(),
+                        )
+                        .await?;
+                        fallback_used = true;
+                        provider_options = options;
+                        retry_count = 0;
+                        continue;
+                    }
+                    Heal::GiveUp => {
+                        return Err(Error::Custom(utils::give_up_message(&format!(
+                            "Agent `{agent_name}` failed sending completions request: {e}"
+                        )))
+                        .into());
+                    }
                 }
             }
         }
@@ -323,14 +385,27 @@ pub async fn handle_skill(
 
         // if no tool calls (or tools were not offered on the last step), return the final response of the skill
         if tool_calls.is_empty() || last_step {
-            return Ok(format!("Agent `{agent_name}` response:\n{text_response}"));
+            return Ok(text_response);
         }
 
         let mut sub_workers = JoinSet::new();
         let mut blocked: Vec<(String, String)> = vec![];
 
+        // a question to the user gates everything else in the same step
+        let has_ask = tool_calls.iter().any(|c| c.func.name == "ask_user");
+
         // parallel execution of sub-tool calls (handling both basic system tools and IPC tools)
         for tool_call in tool_calls {
+            if has_ask && tool_call.func.name != "ask_user" {
+                blocked.push((
+                    tool_call.id.clone(),
+                    "Not executed: ask_user was called in the same step. Wait for the user's answer, \
+                     then call this tool again if it is still needed."
+                        .into(),
+                ));
+                continue;
+            }
+
             // protection from endless loops: the same call with the same arguments is not executed again and again
             let key = format!("{}:{}", tool_call.func.name, tool_call.func.json_str);
             let times = seen_calls.entry(key).or_insert(0);
@@ -364,6 +439,7 @@ pub async fn handle_skill(
                         agent_name,
                         skill_name,
                         session_info,
+                        skill_facts,
                         current_path,
                         tx.clone(),
                         tool_call,
@@ -433,7 +509,7 @@ pub async fn handle_skill(
     }
 }
 
-/// Executes one tool call of the skill (basic runtime tools or an agent tool over IPC).
+/// Executes one tool call of the skill (a built-in tool or an agent tool over IPC).
 ///
 /// Errors are returned to the caller, which turns them into a tool result for the model.
 async fn run_sub_tool(
@@ -442,50 +518,40 @@ async fn run_sub_tool(
     agent_name: String,
     skill_name: String,
     session_info: SessionInfo,
+    skill_facts: bool,
     current_path: Option<PathBuf>,
     tx: Sender<Bytes>,
     tool_call: ToolCall,
 ) -> Result<(String, String)> {
-    match tool_call.func.name.as_str() {
-        "js_eval" => {
-            let eval: EvalAction = tool_call.parse_args()?;
-            tx.send(
-                Event::Thinking(format!(
-                    "Executing JavaScript code: {:80}...",
-                    &eval.code
-                ))
-                .into(),
-            )
-            .await
-            .ok();
-            let result = skills::handle_eval(eval).await?;
-            Ok((tool_call.id, format!("JS Result:\n{result}")))
+    if Builtin::exists(&tool_call.func.name) {
+        let builtin = Builtin::parse(&tool_call).map_err(Error::Custom)?;
+
+        // the model may ask for a tool that was not offered to this skill (e.g. `run_script`)
+        if !builtin.access().in_skill(skill_facts) {
+            let text = format!(
+                "Tool error: the tool `{}` is not available here.",
+                tool_call.func.name
+            );
+            return Ok((tool_call.id, text));
         }
-        "remember_fact" => {
-            let act: RememberFact = tool_call.parse_args()?;
-            let user = UserState::get_or_init(session_info.id.user_id).await?;
-            let res = skills::handle_remember_fact(&user, act).await?;
-            tx.send(Event::Thinking(res.text.clone()).into()).await.ok();
-            Ok((tool_call.id, format!("Memory Operation Result:\n{}", res.text)))
-        }
-        "search_fact" => {
-            let act: SearchFact = tool_call.parse_args()?;
-            let user = UserState::get_or_init(session_info.id.user_id).await?;
-            let res_msg = skills::handle_search_fact(&user, act).await?;
-            tx.send(Event::Thinking(res_msg.clone()).into()).await.ok();
-            Ok((tool_call.id, format!("Memory Operation Result:\n{res_msg}")))
-        }
-        _ => {
-            super::handle_tool(
-                client,
-                sock_path,
-                agent_name,
-                skill_name,
-                tool_call,
-                current_path,
-                tx,
-            )
-            .await
-        }
+
+        let ctx = Ctx {
+            sid: session_info.id,
+            tx: &tx,
+            session: None,
+        };
+        let reply = builtin.run(&ctx).await;
+        return Ok((tool_call.id, reply.text));
     }
+
+    super::handle_tool(
+        client,
+        sock_path,
+        agent_name,
+        skill_name,
+        tool_call,
+        current_path,
+        tx,
+    )
+    .await
 }

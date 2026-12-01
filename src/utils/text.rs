@@ -74,6 +74,23 @@ pub fn strip_markdown(text: &str) -> String {
     out
 }
 
+/// One-line preview of code or any text for status lines and logs: whitespace is collapsed and
+/// the text is cut to `max_chars` characters (UTF-8 aware). Unlike `truncate_inline` the markdown
+/// is kept as is (it is code).
+///
+/// NB: `{text:80}` in a format string only PADS to 80 characters, it never truncates.
+pub fn preview(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut chars = normalized.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
 pub fn truncate_inline(text: &str, max_chars: usize) -> String {
     let cleaned = strip_markdown(text);
     let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -127,4 +144,91 @@ pub fn fact_key(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Cleans keywords of a fact: trims, drops empty and duplicate (case-insensitive) tags,
+/// keeps at most 8 tags of at most 40 characters each.
+pub fn clean_tags(tags: Vec<String>) -> Vec<String> {
+    const MAX_TAGS: usize = 8;
+    const MAX_TAG_CHARS: usize = 40;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for tag in tags {
+        let tag: String = tag.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tag: String = tag.chars().take(MAX_TAG_CHARS).collect();
+        if tag.is_empty() || !seen.insert(tag.to_lowercase()) {
+            continue;
+        }
+        out.push(tag);
+        if out.len() >= MAX_TAGS {
+            break;
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_cuts_and_collapses() {
+        assert_eq!(preview("ls   -la\n  /tmp", 100), "ls -la /tmp");
+        assert_eq!(preview("привет мир", 6), "привет...");
+        assert_eq!(preview("short", 10), "short");
+    }
+
+    #[test]
+    fn strip_markdown_removes_markup_and_code_blocks() {
+        let text = "# Title\n- item **bold** and `code`\n```rust\nlet x = 1;\n```\n[link](http://x.y) end";
+        let out = strip_markdown(text);
+        let norm = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(norm, "Title item bold and code link end");
+    }
+
+    #[test]
+    fn truncate_inline_counts_chars_not_bytes() {
+        assert_eq!(truncate_inline("привет мир", 6), "привет...");
+        assert_eq!(truncate_inline("short", 10), "short");
+    }
+
+    #[test]
+    fn fact_query_is_short_and_plain() {
+        let long = "слово ".repeat(200);
+        assert!(fact_query(&long).chars().count() <= 300);
+        assert_eq!(fact_query("**Hello**   `world`"), "Hello world");
+    }
+
+    #[test]
+    fn trivial_messages_are_detected() {
+        for m in ["ok", "Спасибо!", "  да ", "...", ""] {
+            assert!(is_trivial_message(m), "{m:?}");
+        }
+        assert!(!is_trivial_message("what is my cat's name"));
+    }
+
+    #[test]
+    fn fact_key_ignores_case_and_spacing() {
+        assert_eq!(fact_key("  У  меня КОШКА "), fact_key("у меня кошка"));
+    }
+
+    #[test]
+    fn clean_tags_dedups_and_limits() {
+        let tags = vec![
+            " Rust ".to_owned(),
+            "rust".to_owned(),
+            "".to_owned(),
+            "a".repeat(100),
+        ];
+        let out = clean_tags(tags);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], "Rust");
+        assert_eq!(out[1].chars().count(), 40);
+
+        let many: Vec<String> = (0..20).map(|i| format!("t{i}")).collect();
+        assert_eq!(clean_tags(many).len(), 8);
+    }
 }

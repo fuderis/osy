@@ -17,3 +17,6 @@ pub use trace::*;
 
 pub mod exec;
 pub use exec::*;
+
+pub mod facts;
+pub use facts::*;

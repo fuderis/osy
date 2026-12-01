@@ -14,6 +14,8 @@ struct SkillMeta {
     module: Ident,
     description: String,
     prompt: String,
+    /// `#[skill(facts = true)]`: the skill's LLM gets `remember_fact` / `search_fact`.
+    facts: bool,
     tools: Vec<ToolMeta>,
 }
 
@@ -53,7 +55,7 @@ fn extract_doc_description(attrs: &[Attribute]) -> String {
         .join("\n")
 }
 
-#[proc_macro_derive(AgentSkill, attributes(skill, tool))]
+#[proc_macro_derive(Skill, attributes(skill, tool))]
 pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let enum_name = &input.ident;
@@ -84,6 +86,7 @@ pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
         };
 
         let description = meta.description;
+        let facts = meta.facts;
 
         // 1. Forming skills_list()
         skills_list_arms.push(quote! {
@@ -91,7 +94,7 @@ pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
                 str!(#enum_name::#variant_name),
                 #description,
                 #final_prompt,
-            )
+            ).with_facts(#facts)
         });
 
         // 2. Generating tools_list()
@@ -184,6 +187,7 @@ fn parse_variant_attributes(variant_name: &Ident, attrs: &[Attribute]) -> SkillM
         module: module_ident.clone(),
         description,
         prompt: String::new(),
+        facts: false,
         tools: Vec::new(),
     };
 
@@ -206,6 +210,12 @@ fn parse_variant_attributes(variant_name: &Ident, attrs: &[Attribute]) -> SkillM
                         if let Expr::Lit(expr_lit) = nv.value {
                             if let syn::Lit::Str(s) = expr_lit.lit {
                                 meta.prompt = s.value();
+                            }
+                        }
+                    } else if nv.path.is_ident("facts") {
+                        if let Expr::Lit(expr_lit) = nv.value {
+                            if let syn::Lit::Bool(b) = expr_lit.lit {
+                                meta.facts = b.value;
                             }
                         }
                     }

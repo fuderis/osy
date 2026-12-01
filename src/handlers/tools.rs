@@ -1,4 +1,4 @@
-use crate::{Manager, prelude::*};
+use crate::{Manager, prelude::*, utils::secrets};
 
 use anylm::api::{ToolCall, ToolCallFunction};
 use osy_share::{Event, ToolQuery};
@@ -78,7 +78,8 @@ pub async fn handle_tool(
     let tool_call_id = tool_call.id;
     // a call made by the model (not a direct CLI call): its errors must reach the model
     let by_model = !tool_call_id.is_empty();
-    let log_json = func.json_str.replace('\n', " ");
+    // secret-looking arguments never go to the logs or to the client
+    let log_json = secrets::redact_args(&func.json_str).replace('\n', " ");
 
     let msg = format!(
         "Calling `{agent_name}.{skill_name}.{}` tool: {log_json}",
@@ -89,7 +90,12 @@ pub async fn handle_tool(
 
     let request_path = format!("/skills/{skill_name}/call/{}", func.name);
     let payload = match func.parse_args::<JsonValue>() {
-        Ok(payload) => payload,
+        // placeholders of secrets entered by the user are replaced by the real values only here,
+        // on the way to the agent: the model never sees them
+        Ok(mut payload) => {
+            secrets::resolve_json(&mut payload);
+            payload
+        }
         // invalid arguments are the model's mistake: tell it instead of aborting the whole skill
         Err(e) if by_model => {
             return Ok((
@@ -165,7 +171,7 @@ pub async fn handle_tool(
 
                 let response = tokio::select! {
                     _ = tx.closed() => return Err(Error::ConnectionClosed.into()),
-                    res = callback.recv::<JsonValue>(Duration::from_secs(120)) => res?,
+                    res = callback.recv::<JsonValue>(crate::tools::DIALOG_TIMEOUT) => res?,
                 };
 
                 if let Some(value) = response {
@@ -208,5 +214,6 @@ pub async fn handle_tool(
         full_text = "Tool finished without output.".into();
     }
 
-    Ok((tool_call_id, full_text))
+    // a tool could echo a secret back: hide it from the model
+    Ok((tool_call_id, secrets::mask(&full_text)))
 }

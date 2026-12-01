@@ -1,178 +1,104 @@
-# Предложения по улучшению
+# Improvement proposals
 
-Оценка трудоёмкости: **S** — до часа-двух, **M** — день, **L** — несколько дней.
-Наблюдения основаны на коде в архиве. Пункты со словом «проверить» требуют запуска: внешние крейты (`anylm`, `cistern`, `pearce`) в архиве отсутствуют.
+Effort estimate: **S** up to an hour or two, **M** a day, **L** several days.
+Observations are based on the code in the repository. External crates (`anylm`, `cistern`, `pearce`, `rigging`, `atoman`) are not part of it, and the
+sandbox in which the v0.29 changes were made had no Rust toolchain: **the changes were never compiled or run**. Items marked "verify" need a first build.
 
-## Сводка и статус
+## Summary and status
 
-| ID | Что | Статус |
+| ID | What | Status |
 |---|---|---|
-| P0-1 | Ошибки tools возвращать модели, а не падать | ✅ |
-| P0-2 | Повтор не дублирует выполненные задачи | ✅ (ошибка skill = результат, итерация не перезапускается) |
-| P0-3 | Авто-RAG не ищет по control prompt | ✅ |
-| P0-4 | Дедупликация фактов не удаляет данные | ✅ |
-| P0-5 | Накопление system-сообщений при рекурсии | ✅ исправлено, **проверить** дампом (см. [self-healing.md](self-healing.md#проверить-после-сборки)) |
-| P0-6 | Дамп контекста в `warn!` | ✅ заменён строкой с числом сообщений |
-| T-1 | Silent-операции без control-итерации | ✅ |
-| T-2 | Прямой возврат результата skill без control-вызова | ⏳ |
-| T-3 | Порядок контекста под prompt caching, время до минуты | ✅ |
-| T-4 | Карта диалога: кэш, лимит | ✅ (скользящее резюме ⏳) |
-| T-5 | Короткие ID | ◐ ID убраны из блоков rules и facts; в результатах `search_fact` остались (нужны для `replaces`) |
-| T-6 | Лаконичный skill-промпт | ✅ (в коде по умолчанию, см. примечание о `config.toml` в [architecture.md](architecture.md#конфигурация-configconfigtoml)) |
-| T-7 | Fact-tools у skills по запросу | ⏳ (нужна правка макроса `AgentSkill`) |
-| T-8 | Кэш списка tools агента | ⏳ |
-| T-9 | Переделка RAG ([rag-facts.md](rag-facts.md), [cistern-search.md](cistern-search.md)) | ✅ метрика, гибридный поиск, индексация, `/facts probe`, `/facts reindex`; `tags` и стенд recall@k ⏳ |
-| T-10 | Учёт токенов и стоимости | ⏳ |
-| E-1 | Notes ([notes-design.md](notes-design.md)) | ⏳ (есть проект) |
-| E-2 | Self-healing v2 ([self-healing.md](self-healing.md)) | ◐ ошибки как результаты, бюджеты, backoff, лимит повторов, последний шаг без tools; классификация ошибок и fallback-модель ⏳ |
-| E-3 | Конфиг: раздельные лимиты | ✅ (мёртвые `preserve_messages`, `compress_prompt` помечены как зарезервированные) |
-| E-4 | Тесты с mock-LLM | ⏳ |
-| E-5 | Безопасность `Script`, сеть, секреты | ⏳ |
-| E-6 | Документация для авторов агентов | ⏳ |
+| P0-1 | Tool errors are returned to the model instead of crashing | ✅ |
+| P0-2 | A retry does not repeat finished tasks | ✅ (a skill error is a result, the iteration is not restarted) |
+| P0-3 | Auto-RAG does not search by the control prompt | ✅ |
+| P0-4 | Fact deduplication does not delete data | ✅ |
+| P0-5 | System messages piling up during recursion | ✅ fixed, **verify** with a dump (see [self-healing.md](self-healing.md#verify-after-the-build)) |
+| P0-6 | Context dump in `warn!` | ✅ replaced with a line carrying the message count |
+| T-1 | Silent operations without a control round | ✅ |
+| T-2 | A skill result goes straight to the user | ✅ `use_skill{finalize: "direct" \| "llm"}`, default direct for a single successful skill |
+| T-3 | Context order for prompt caching, time to the minute | ✅ |
+| T-4 | Dialog map: cache, limit, rolling summary | ✅ (summary: background LLM call, `Key::Summary`, `summary_every_turns`) |
+| T-5 | Short IDs | ✅ no IDs in rules/facts blocks; `#n` in `search_fact` results and similar-fact replies, `replaces = "#n"` |
+| T-6 | Concise skill prompt | ✅ (in the code defaults, see the `config.toml` note in [architecture.md](architecture.md#configuration-configconfigtoml)) |
+| T-7 | Fact tools for skills on demand | ✅ `#[skill(facts = true)]`, off by default |
+| T-8 | Cache of agent tool schemas | ✅ cleared by `refresh` and on agent restart |
+| T-9 | RAG rework ([rag-facts.md](rag-facts.md), [cistern-search.md](cistern-search.md)) | ✅ metric, hybrid search, indexing, `/facts probe`, `/facts reindex`, `tags`, `osy facts eval` |
+| T-10 | Token and cost accounting | ◐ token counts from the `anylm` tokenizer (`tokens_count`): `Event::Usage`, chat footer, `osy trace`, `execution.max_tokens_per_turn`; the provider's own numbers, cached tokens and cost ⏳ |
+| E-1 | Notes ([notes-design.md](notes-design.md)) | ✅ |
+| E-2 | Self-healing v2 ([self-healing.md](self-healing.md)) | ◐ errors as results, budgets, backoff, repeat limit, last step without tools, error classification, fallback model; typed errors from `anylm` ⏳ |
+| E-3 | Config: separate limits | ✅ (dead `preserve_messages` is `preserve_pairs`; `compress_prompt` is now used by the rolling summary) |
+| E-4 | Tests | ◐ unit tests for the pure logic; scenario tests with a mock LLM ⏳ (see below) |
+| E-5 | Security of `Script`, network, secrets | ◐ script confirmation, secrets vault, log redaction, Windows build fix ✅; server bind address ⏳ verify |
+| E-6 | Documentation for agent authors | ✅ [agent-guide.md](agent-guide.md), template with four examples |
+| S-1 | Dynamic sudo password | ✅ whole script runs as root, password via stdin ([dialogs.md](dialogs.md)) |
+| S-2 | `ask_user` tool, one `Dialog::Input` with `secret` | ✅ |
+| S-3 | Legacy `search_text` removed from `UserFact` | ✅ (old databases are not migrated) |
 
-Ниже — исходные описания проблем (по ним сделаны правки).
+## What the v0.29 round changed
 
----
+- **sudo.** The script itself now runs as root (`sudo -S -p '' -k -- bash -c`, password on stdin, in-memory cache with a TTL), instead of caching with `sudo -v`,
+  which could not work without a terminal and never elevated the script. See [dialogs.md](dialogs.md).
+- **Dialogs.** `Dialog::Prompt` + `Dialog::Secret` → `Dialog::Input { multiline, secret }`; `Dialog::Script` has `needs_confirm` (default `true`).
+  `Event::Usage` was added.
+- **`ask_user`** for the orchestrator and for skills, with gating of the other calls of the step and secrets that never reach the model.
+- **Notes**, **rolling summary**, **direct finalize**, **tags** and **short IDs**, **tool-schema cache**, **`facts = true`**, **error classification and fallback model**,
+  **token accounting and budget**, **`osy facts eval`**, `search_text` removal.
+- Windows: the raw `UnixStream` liveness check was replaced with an IPC `/ping`, so `manager/agent.rs` no longer pulls in a Unix-only import.
 
-## P0. Корректность
+## What the scripts round changed
 
-### P0-1. Ошибки tools — в результат tool
+- **Bug: `run_script` returned an empty answer.** `needs_followup` in `handlers/query.rs` ignored scripts, so the turn ended right after the script ran and the
+  model never saw the result. Now every non-silent tool result (JS, questions, scripts) forces a control round. A retry of the planning step also clears
+  the collected scripts (they used to run twice).
+- **Script safety.** The model can no longer switch the confirmation off (`needs_confirm` left the tool schema). The CLI classifies each script
+  (`utils/guard.rs`: safe / review / dangerous): read-only scripts run silently, the rest asks, dangerous ones with a warning; `execution.script_confirm`,
+  `execution.script_timeout_secs`. See [scripts.md](scripts.md).
+- **Structure.** `src/skills/` → `src/builtin/` (a *skill* is now only an agent), one file per tool, one registry (`builtin!` in `builtin/mod.rs`) instead of
+  three copies of the dispatch (`handle_query`, `handle_skill`, `Manager`) and the `MemoryCall` enum. A skill cannot call a built-in tool it was not given.
+  The derive macro `AgentSkill` is now `Skill` (`osy_skill::Skill`).
+- Status lines used `{:80}` (pads, never truncates): replaced by `utils::preview`. Output of a script is clipped for the model (6000 characters per stream).
+  `ask_retry` was a copy of `Dialog::confirm`. Dialog timeouts are one constant (`builtin::DIALOG_TIMEOUT`, 300 s). `js_eval` runs in `spawn_blocking`;
+  the unused `eval_json`/`reset` are gone.
+- **`js_eval` stays**: it is instant, sandboxed, works on every OS and inside skills (which get no `run_script`); the cost is the `boa_engine` dependency.
+  Revisit if it turns out to be rarely used.
 
-`js_eval` в оркестраторе и любой `Err` воркера в skill завершают запрос; ошибки агента (`Event::Error`) в результат не попадают.
-Модель не может исправить свой вызов. Правка в [self-healing.md](self-healing.md#конкретные-правки) занимает несколько строк и оживляет весь механизм.
+**Verify after the build:** `cargo test` (new tests: `utils/guard.rs`, `builtin/run_script.rs`, `utils/text.rs::preview`, `utils/script.rs`); a manual run of
+`ls`, `touch x`, `rm -rf x`, and a script with `sudo`; a model that calls `run_script` together with `ask_user`.
 
-### P0-2. Повтор не должен повторять выполненное
+## Breaking changes
 
-При ошибке одной из параллельных задач `continue 'iteration_loop` планирует всё заново без результатов успешных задач.
-Хранить `completed` и показывать модели «A: done, B: failed. Retry only B».
+- `osy-share` wire format: `Dialog::Prompt` is now `Dialog::Input` (old payloads still parse thanks to a serde alias), `Dialog::Secret` is gone, `Dialog::Script` has `needs_confirm`,
+  `Event::Usage` is new, `Skill` has `facts`. **Rebuild all agents.**
+- `remember_fact.replaces` is a string (`"#3"`), `search_fact` results show `#n` instead of `[ID: …]`.
+- Skills no longer get `remember_fact`/`search_fact` unless declared with `#[skill(facts = true)]`.
+- `UserFact.search_text` is removed; databases written by older versions are not supported (clear facts or re-add them).
+- A built-in `Dialog::Script` now asks the user for confirmation unless the sender used `confirmed_script` or the script is provably read-only (see [scripts.md](scripts.md)).
+- The derive macro `AgentSkill` is renamed to `Skill`: in agents `use osy_skill::Skill;` and `#[derive(Skill, …)]`. The built-in tool `notes` was `apply_notes` all along; the module `skills/` is `builtin/`.
+- Changed prompts apply only to a fresh `config.toml` (see [architecture.md](architecture.md#configuration-configconfigtoml)).
 
-### P0-3. Авто-RAG на служебном тексте
+## Not done (and why)
 
-В `handle_query` авто-RAG берёт `message.extract_texts()`. На итерациях > 0 это control prompt: ищутся факты по служебной фразе (лишний embedding и шум в промпте).
-Решение: искать только при `iteration == 0` по `root_user_msg` и переиспользовать факты.
+| Item | Reason |
+|---|---|
+| **Provider-reported usage** (its tokenizer, cached tokens, cost) | `anylm` exposes only `Chunk::Text`/`Chunk::Tool`; the kernel counts locally with the `anylm` tokenizer (`anylm::utils::count_tokens`, `Messages::tokens_count`). Replace the `Usage::add_*` calls when `anylm` reports usage |
+| **Typed LLM errors** | Same: only message text is available, classification is heuristic (`utils/errors.rs`) |
+| **Scenario tests with a mock LLM** (stream error retry, JS error, one of two skills failing, iteration limit, client disconnect) | Needs a seam over `anylm::Completions` (a trait or a constructor that takes a scripted stream); the crate source was not available. The pure parts are unit-tested instead |
+| **Server bind address** | The `127.0.0.1` binding lives in `pearce`; check it with `ss -ltnp \| grep 7878` (must not be `0.0.0.0`) |
+| **Per-role models, config validation, loop-depth/time limits for the JS runtime** (E-3 extras) | Not started |
+| `search_fact` with several `queries`, embedding LRU cache, lexical channel over `tags` | Planned in [rag-facts.md](rag-facts.md) |
+| Windows support | Agents use Unix sockets; the project supports Linux and macOS |
 
-### P0-4. Деструктивная дедупликация
+## Verify after the first build
 
-`save_fact` удаляет всех соседей выше `dedup_similarity`, не глядя на смысл. Подробности и решение — [rag-facts.md, п. 7](rag-facts.md#7-дедупликация-без-потерь).
+Spots where the code relies on the behaviour of crates that were not available. A compile error or a wrong guess is most likely here:
 
-### P0-5. Накопление system-сообщений (проверить)
-
-`messages`, который передаётся в рекурсивный `handle_query`, уже содержит system-сообщения (карта диалога, блок rules/facts/assist-prompt), а на следующей итерации
-они **добавляются снова** к `raw_messages`. Кроме того, при `iteration == 0` сообщение пользователя дописывается в контекст ещё раз (`guard.add_message(message.clone())`),
-хотя оно уже входит в `builder`. Если `anylm` не фильтрует дубли по `Visibility::Internal`, то промпт растёт с каждой итерацией ровно там, где проект должен экономить.
-
-Проверка: поднять `max_iterations`, сделать запрос с `use_skill` и посмотреть `CONTEXT MESSAGES` (дамп уже есть, см. P0-6) на итерациях 1–2.
-Исправление: хранить в рекурсии только «хвост» (сообщения текущего хода), а system-блоки собирать заново на каждой итерации из источников.
-
-### P0-6. Дамп контекста в `warn!`
-
-`warn!("CONTEXT MESSAGES: {:#?}", …)` пишет в лог rules, facts и историю при каждой итерации. Убрать или перенести за `RUST_LOG=trace` / флаг конфига.
-Аналогично `Calling x.y.z tool: {json}` уходит в лог и клиенту как `Thinking`: если в аргументах секрет, он будет виден.
-
----
-
-## T. Токены
-
-### T-1. Silent-операции
-
-`remember_fact`, `notes` (и `search_fact`, если авто-RAG уже дал результат) не требуют control-итерации, если модель уже написала ответ.
-Сейчас любой вызов этих tools запускает ещё один полный LLM-вызов. Решение: поле `silent` у результата; `had_actions` считается только по несилентным операциям, либо при пустом тексте.
-Экономия: 1 из 3 вызовов на «запомни».
-
-### T-2. Результат skill — напрямую пользователю
-
-Сейчас для одного действия: планирование (1) → skill (≥2) → control (1) = ≥ 4 вызова, причём skill уже сформулировал ответ,
-а оркестратор пересказывает его целиком с полным контекстом.
-
-Предложение: параметр `use_skill{ finalize: "direct" | "llm" }` (по умолчанию `direct`, если задача одна и оркестратор не написал текст).
-При `direct` текст skill стримится как `Answer`, control-итерации нет. `llm` — когда ответ нужно скомбинировать или объяснить.
-Дополнительно: skill возвращает **сжатый результат**, а не вежливое сообщение (T-6).
-
-### T-3. Порядок контекста под prompt caching
-
-Сейчас статичная часть (assist prompt, список skills) стоит в последнем system-сообщении после истории, а в начале лежит карта диалога, которая меняется каждый ход.
-Для провайдера с prompt caching кэшируемый префикс почти пустой. Системный блок содержит время с секундами.
-
-Порядок «стабильное → изменчивое»:
-
-```
-[system]  assist prompt + список skills + rules        ← меняется редко
-[system]  dialog map                                   ← меняется раз в ход
-[history] последняя пара (+ шаги хода)
-[system]  время (с точностью до минуты) + notes + facts ← меняется часто
-[user]
-```
-
-Если провайдер не кэширует префиксы, ничего не теряется. Размер: S.
-
-### T-4. Карта диалога
-
-- **Кэш:** держать готовую карту в `Session` и обновлять инкрементально в `write_messages` (сейчас — полное чтение всех пар из Sled на каждой итерации).
-- **Лимит:** последние N ходов (например, 20) полностью, более старые — сжато или в виде резюме.
-- **Скользящее резюме:** в конфиге уже есть `compress_prompt` и `preserve_messages`, но код их не использует. Реализовать: при превышении лимита свернуть старые ходы в 5–10 пунктов (фоновый вызов), хранить в `Key::Summary`.
-- Для длинных ответов ассистента брать начало и конец (вывод чаще в конце).
-
-### T-5. Короткие ID
-
-В промптах правила и факты помечены `[ID: 17321…]` (u64, 19 цифр, токенизируется плохо). Использовать `#1…#n` на запрос с отображением в реальный ID на стороне ядра.
-Размер: S, эффект на каждый запрос.
-
-### T-6. Лаконичный skill-промпт
-
-`SKILL_PROMPT` почти дословно повторяет `ASSISTANT_PROMPT` (персона, «subtle humor», «end with a clarifying question»).
-Для исполнителя это лишние входные и выходные токены, а потом оркестратор всё равно переписывает. Выделить общий блок персоны и дать skill-роли строгий формат:
-«Return only the result: facts, values, status. No greetings, no questions. ≤ N words».
-
-### T-7. Fact-tools у skills — по запросу
-
-Каждому skill добавляются схемы `remember_fact` и `search_fact`; skills редко ими пользуются, а схемы стоят токенов на каждом шаге. Включать флагом в `#[skill(facts = true)]`.
-Это ещё и ближе к заявленной изоляции.
-
-### T-8. Кэш tools агента
-
-`handle_skill` на каждом вызове делает `POST /skills/{skill}/tools` по UDS. Схемы статичны до перезапуска агента: кэшировать в `Manager` при регистрации и сбрасывать в `refresh`.
-
-### T-9. RAG
-
-См. [rag-facts.md](rag-facts.md): убрать перевод, перенести «нормализацию» в аргументы `remember_fact`, гибридный поиск, безопасная дедупликация, стенд для оценки.
-
-### T-10. Учёт токенов
-
-Проект про экономию токенов, но самих токенов он не считает. Добавить `Event::Usage { prompt, completion, cached }` из ответов провайдера, суммировать на запрос, показывать в футере чата и писать в `osy trace`.
-Дополнительно: `max_tokens_per_turn` в `[execution]`, чтобы «жёсткий потолок» стал реальным, а не только лимитом итераций.
-
----
-
-## E. Эргономика и надёжность
-
-### E-1. Notes
-См. [notes-design.md](notes-design.md).
-
-### E-2. Self-healing v2
-См. [self-healing.md](self-healing.md): ошибка как наблюдение, бюджеты, детектор циклов, частичный retry, backoff.
-
-### E-3. Конфиг
-
-- Разделить `max_iterations` на `orchestrator_max_iterations` и `skill_max_iterations`.
-- Удалить или реализовать `preserve_messages` и `compress_prompt` (сейчас мёртвый код).
-- `runtime.instruction_limit` на деле выставляет лимит итераций циклов Boa (`set_loop_iteration_limit`): назвать честно и добавить лимит рекурсии и общего времени.
-- Валидация конфига при старте и сообщение вместо молчаливого дефолта.
-- Выбор модели per-role: оркестратор, skill, служебные вызовы (если они останутся) — разные модели и цены.
-
-### E-4. Тесты
-
-В репозитории нет тестов ядра (только заглушка в шаблоне агента). Самое ценное — **сценарные тесты с mock-LLM**: подменяемый `Completions`, который отдаёт заранее заданные стримы
-(текст, tool call, ошибка, пустой ответ). Покрыть: retry при ошибке стрима, JS-ошибка, падение одного из двух параллельных skills, лимит итераций, отключение клиента.
-Плюс юнит-тесты `strip_markdown`, `SessionId::from_str`, `build_fact_query`, дедупликации.
-
-### E-5. Безопасность
-
-- `Dialog::Script` исполняется CLI сразу. Ввести политику: `Script` без предшествующего `Confirm` отклоняется клиентом, либо `Script` содержит флаг `needs_confirm` по умолчанию `true`.
-- Проверить, что сервер на 7878 слушает только `127.0.0.1` (в коде CLI используется `127.0.0.1`, а привязка сервера находится в `pearce`). Иначе любой в сети может звать `/sessions/*/query`.
-- Секреты: `Dialog::Secret` не логировать; фильтровать аргументы tools в `Thinking` и логах.
-- Windows: `tokio::net::UnixStream` в `manager/agent.rs` доступен только на Unix, а README обещает Named Pipes. Либо `cfg`-ветка, либо убрать Windows из заявленной поддержки.
-
-### E-6. Документация для авторов агентов
-
-Шаблон `crates/agent` содержит один `hello`. Добавить примеры: tool с `Dialog::Confirm`, tool со стримом `Thinking`, skill с собственным `prompt`, работа с `current_path`. README шаблона не заполнен (`...` в описании).
-
+1. `rigging`: `Block<Input>::secret(bool)` accepts `false` too; `show_sub_widget(input_block, ..)` returns something that has `is_empty()` / `trim_end_matches(..)` (a `String`); `Confirmation` has `Yes`, `Always` (and a third variant covered by `_`).
+2. `pearce`: `Callback::recv::<T>` returns `Result<Option<T>>`; `Response`/`Json<RemoveQuery>` usage in the new notes handlers mirrors the rules handlers.
+3. `anylm`: `Tool: Serialize` (used to count schema tokens), `anylm::utils::count_tokens` and `Messages::tokens_count` are public (sources checked), `Options::model(&str)` is a by-value builder, `#[derive(Schema)]` accepts `Vec<u64>`, `Vec<String>`, `Option<String>`, `Option<u8>` fields.
+4. `atoman`: `Result`/`StdResult` aliases, `warn!`/`info!` usable outside `#[log]` functions, `Config::get()` derefs to `Config` (`&cfg` is passed as `&Config`).
+5. `cistern`: removing `search_text` from the stored `UserFact` is compatible with an empty/new database (an old database may fail to deserialize).
+6. `serde`: `#[serde(alias = "Prompt")]` on an enum variant inside an externally tagged enum.
+7. The `Skill` macro: `with_facts(bool)` is emitted in `skills_list()`; the template with four `#[tool]` attributes expands correctly (`WhereAction`, `ConfirmDemoAction`, …).
+8. Run `cargo test`: new unit tests are in `share/note.rs`, `share/fact.rs`, `utils/{script,secrets,usage,errors,text}.rs`, `skills/{ask,fact,skill}.rs`, `commands/facts.rs`.
+9. Manual checks: `/notes` round trip; `ask_user` confirm/input/select/secret in the TUI; an elevated script with and without a cached sudo timestamp, with a wrong password (3 attempts)
+   and with a declined confirmation; `osy facts eval`; a long session crossing 40 turns (rolling summary); `fallback_model` by pointing `completions` at a dead model.

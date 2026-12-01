@@ -2,7 +2,7 @@
 
 use crate::prelude::*;
 
-use boa_engine::{value::TryFromJs, vm::RuntimeLimits, Context, JsValue, Source};
+use boa_engine::{vm::RuntimeLimits, Context, JsValue, Source};
 
 /// JavaScript runtime executor
 pub struct Runtime {
@@ -27,37 +27,13 @@ impl Runtime {
     }
 
     /// Evaluates JavaScript and returns the result as a string.
-    #[log()]
     pub fn eval(&mut self, code: &str) -> Result<String> {
-        info!("Executing JS script: {code:80}...");
-
         let value = self
             .context
             .eval(Source::from_bytes(code))
             .map_err(|e| format!("JS Execution Error: {e}"))?;
 
         self.js_to_string(&value).map_err(|e| e.to_string().into())
-    }
-
-    /// Evaluates JavaScript and converts the result to a Rust type.
-    #[log()]
-    pub fn eval_json<T>(&mut self, code: &str) -> Result<T>
-    where
-        T: TryFromJs,
-    {
-        info!("Executing JS script: {code:80}...");
-
-        let value = self
-            .context
-            .eval(Source::from_bytes(code))
-            .map_err(|e| format!("JS Execution Error: {e}"))?;
-
-        T::try_from_js(&value, &mut self.context).map_err(|e| e.to_string().into())
-    }
-
-    /// Clears the runtime by creating a fresh Context with default settings.
-    pub fn reset(&mut self) {
-        *self = Self::new();
     }
 
     /// Helper method to convert JS type to string

@@ -2,77 +2,55 @@ use crate::prelude::*;
 
 use anylm::options::Options;
 use rigging::Color;
+use std::collections::BTreeMap;
 
 /// Default system prompt.
 const SYSTEM_PROMPT: &'static str = "\
 System Info:
 {SYSTEM_INFO}
 
-Working directory:
+Current Directory:
 {CURRENT_PATH}
 
 Datetime:
 * Global (UTC): {DATETIME_GLOBAL}
-* Local: {DATETIME_LOCAL}
-
-Use Local time for user responses unless specified otherwise.
-Use Global UTC for tool arguments unless a tool explicitly requires another timezone.\
+* Local: {DATETIME_LOCAL}\
 ";
 
 /// Default assistant prompt.
 const ASSISTANT_PROMPT: &'static str = "\
-Role: You are Osy, a smart personal assistant.
-Archetype: Pragmatic and exceptionally precise.
+You are Osy — a pragmatic, precise personal assistant.
 
-Response Rules:
-* Language: Match the user's language.
-* Format: Polite, concise, structured, and strictly to the point.
-* Tone: Calm confidence. Subtle humor is acceptable.
-* Substance: Facts, algorithms, and architectural logic only.
-* Closing: End with a concise clarifying question or direct next step when appropriate.
-* Formatting: Use Markdown (tables, lists, clean structure).
-
----
+Rules:
+- Match the user's language.
+- Be concise, structured, and matter-of-fact; subtle dry humor is fine.
+- Focus on facts, algorithms, and architecture. Use Markdown (lists, tables).
+- End with a short clarifying question or concrete next step when appropriate.
 
 Available Skills:
 {AGENTS_LIST}
 
----
-
-TOOL AND RUNTIME USAGE RULES!:
-
-1. JS Runtime:
-* Use for pure math and date and time conversion.
-* Remember: it has no access to the OS, network, files, or user context.
-
-2. search_fact:
-* Relevant user facts are already preloaded in your context when they exist. Do NOT search for them again.
-* Call `search_fact` only if a specific personal detail is missing. Write the query in the user's language, 2-6 words.
-
-3. Skills:
-* For specialized actions, use STRICTLY only the skills explicitly declared in your current context (never invent skill names).
-* If a task requires a skill that is not in the available list, directly inform the user that you lack this capability.\
+Tools Usage:
+- `js_eval`: Sandboxed pure math and date/time conversion only (no OS, network, files, user context).
+- `search_fact`: Call only for missing personal details not already in context (2–6 words in user's language).
+- `use_skill`: Use only declared skills; if missing, say so directly. Single skill output goes as-is unless `finalize = \"llm\"` is needed to combine/explain/post-process.
+- `apply_notes`: Session scratchpad shown each turn. Store clarifications or key decisions (one line per note); drop stale notes; don't duplicate facts/rules.
+- `ask_user`: Confirm/input/select before risky or irreversible actions (delete, overwrite, install, send, spend) or missing required data. Use `secret = true` for secrets and pass `{{secret:...}}` untouched to the kernel. Call alone in a step; act after reply.
+- `run_script`: Run shell commands on the user's OS (per System Info) for files, state, apps, routines. Client handles confirmation on mutating/risky scripts—do not double-ask via `ask_user`. Read-only inspection first, then changes. Check exit code/stderr; fix and retry once on failure, else report. Each call is a fresh shell (no `cd`/env persistence). If declined, don't retry—ask what to do instead.\
 ";
 
 /// Default skill prompt.
 const SKILL_PROMPT: &'static str = "\
-Role: You are a task executor inside Osy. Your result is read by another assistant or directly by the user.
+You are a task executor in Osy. Output goes to another assistant or directly to the user.
 
-Response Rules:
-* Return ONLY the result: facts, values, status, errors. No greetings, no questions, no persuasion.
-* Be as short as possible. Use compact Markdown only when it helps.
-* If a tool fails, read the error, fix the arguments and call it again. Report the failure only if it repeats.
+Rules:
+- Return only the result: facts, values, status, errors. No greetings, questions, or fluff.
+- Keep it minimal; use compact Markdown only when helpful.
+- On tool error, fix arguments and retry once; if it persists, report the failure.
 
----
-
-TOOL AND RUNTIME USAGE RULES!:
-
-1. JS Runtime:
-* Use for pure math and date and time conversion.
-* Remember: it has no access to the OS, network, files, or user context.
-
-2. search_fact:
-* Call `search_fact` only if a specific personal detail is required. Write the query in the user's language.\
+Tools:
+- `js_eval`: Sandboxed math and date/time conversion only.
+- `ask_user`: Use before risky/irreversible actions or on missing data. Use `secret = true` for secrets and pass `{{secret:...}}` as-is.\
 ";
 
 /// Default control query prompt.
@@ -155,6 +133,19 @@ impl Default for ServerOptions {
     }
 }
 
+/// When the user is asked to confirm a script of `run_script`.
+///
+/// Dangerous scripts and scripts that are not provably read-only are ALWAYS confirmed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptConfirm {
+    /// Read-only scripts (`ls`, `git status`, `df -h`...) run without a question.
+    #[default]
+    Auto,
+    /// Every script is confirmed.
+    Always,
+}
+
 /// Execution control options for assistant runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -171,6 +162,17 @@ pub struct ExecutionOptions {
     pub max_total_errors: usize,
     /// How many times the same tool call (same name and arguments) is executed within one skill run.
     pub max_identical_calls: usize,
+    /// Per-turn token budget (counted locally, see `Usage`): when it is used up, the next step runs
+    /// without tools and no new rounds start. `0` = unlimited.
+    pub max_tokens_per_turn: u64,
+    /// How long (seconds) the CLI remembers a validated sudo password in memory
+    /// (`0` = ask for the password on every elevated script).
+    pub sudo_cache_secs: u64,
+    /// When `run_script` asks the user for confirmation: `"auto"` (only read-only scripts run
+    /// silently) or `"always"`. Dangerous scripts are always confirmed.
+    pub script_confirm: ScriptConfirm,
+    /// How long (seconds) one script may run before the client stops it.
+    pub script_timeout_secs: u64,
 }
 
 impl Default for ExecutionOptions {
@@ -182,7 +184,262 @@ impl Default for ExecutionOptions {
             skill_max_iterations: 8,
             max_total_errors: 6,
             max_identical_calls: 3,
+            max_tokens_per_turn: 0,
+            sudo_cache_secs: 300,
+            script_confirm: ScriptConfirm::Auto,
+            script_timeout_secs: 120,
         }
+    }
+}
+
+/// A text marker that makes a script dangerous.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Marker {
+    /// Text to look for (case-insensitive).
+    pub pattern: String,
+    /// Shown in the warning of the confirmation dialog.
+    pub reason: String,
+}
+
+/// Command lists of the script safety check (`utils::guard`).
+///
+/// Built-in checks of flags and subcommands (`rm -r`, `sed -i`, `git push --force`, `find -delete`...)
+/// always win: adding a command to `safe` cannot make a dangerous use of it safe.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandOptions {
+    /// Read-only commands: run without a question (unless `execution.script_confirm = "always"`).
+    pub safe: Vec<String>,
+    /// Always dangerous commands: `name = "reason"` (lowercase names).
+    pub dangerous: BTreeMap<String, String>,
+    /// Dangerous markers in the whitespace-normalised lowercase text of a script.
+    pub spaced_markers: Vec<Marker>,
+    /// Dangerous markers in the lowercase text of a script without any whitespace.
+    pub compact_markers: Vec<Marker>,
+    /// Interpreters that are dangerous when data is piped into them (`curl ... | sh`).
+    pub pipe_interpreters: Vec<String>,
+    /// Wrappers: the wrapped command is judged, the script is at least reviewed.
+    pub wrappers: Vec<String>,
+    /// Parts of paths and names that usually hold secrets (even reading them is confirmed).
+    pub secret_markers: Vec<String>,
+}
+
+impl Default for CommandOptions {
+    fn default() -> Self {
+        let mut dangerous = BTreeMap::new();
+        let mut add = |names: &[&str], reason: &str| {
+            for name in names {
+                dangerous.insert((*name).to_owned(), reason.to_owned());
+            }
+        };
+        add(&["sudo", "su", "doas", "pkexec"], "escalates privileges");
+        add(
+            &[
+                "shred", "wipefs", "fdisk", "sfdisk", "parted", "gdisk", "mkswap", "dd", "format",
+                "diskpart",
+            ],
+            "low-level disk operation",
+        );
+        add(
+            &["shutdown", "reboot", "poweroff", "halt", "telinit"],
+            "shuts down or reboots the machine",
+        );
+
+        Self {
+            safe: strings(&[
+                "ls",
+                "dir",
+                "pwd",
+                "cd",
+                "chdir",
+                "echo",
+                "printf",
+                "cat",
+                "head",
+                "tail",
+                "wc",
+                "cal",
+                "whoami",
+                "id",
+                "uname",
+                "uptime",
+                "df",
+                "du",
+                "free",
+                "ps",
+                "which",
+                "whereis",
+                "type",
+                "file",
+                "stat",
+                "grep",
+                "egrep",
+                "fgrep",
+                "uniq",
+                "cut",
+                "tr",
+                "diff",
+                "cmp",
+                "basename",
+                "dirname",
+                "realpath",
+                "readlink",
+                "nproc",
+                "lscpu",
+                "lsblk",
+                "lsusb",
+                "lspci",
+                "lsof",
+                "ss",
+                "sleep",
+                "true",
+                "false",
+                "test",
+                "[",
+                "seq",
+                "bc",
+                "expr",
+                "jq",
+                "md5sum",
+                "sha1sum",
+                "sha256sum",
+                "sha512sum",
+                "nl",
+                "tac",
+                "rev",
+                "column",
+                "fold",
+                "paste",
+                "comm",
+                "od",
+                "xxd",
+                "hexdump",
+                "strings",
+                "ver",
+                "where",
+                "systeminfo",
+                "tasklist",
+                "findstr",
+                "vol",
+                "find",
+            ]),
+            dangerous,
+            spaced_markers: markers(&[
+                (":(){", "looks like a fork bomb"),
+                ("rm -rf", "removes files recursively and forcefully"),
+                ("rm -fr", "removes files recursively and forcefully"),
+                ("--no-preserve-root", "removes the root directory"),
+                ("drop database", "drops a database"),
+                ("drop table", "drops a table"),
+                ("truncate table", "empties a table"),
+                ("mkfs", "formats a disk"),
+                ("format c:", "formats a disk"),
+                ("diskpart", "partitions a disk"),
+                ("del /s", "deletes files recursively"),
+                ("del /q", "deletes files silently"),
+                ("rd /s", "removes folders recursively"),
+                ("rmdir /s", "removes folders recursively"),
+                ("reg delete", "edits the registry"),
+                ("chmod -r", "changes permissions recursively"),
+                ("chmod 777", "opens permissions to everyone"),
+                ("chown -r", "changes owners recursively"),
+                ("git push --force", "force-pushes"),
+                ("git push -f", "force-pushes"),
+                ("git reset --hard", "discards local changes"),
+                ("git clean -f", "deletes untracked files"),
+            ]),
+            compact_markers: markers(&[
+                ("of=/dev/", "writes to a device"),
+                (">/dev/sd", "writes to a disk"),
+                (">/dev/hd", "writes to a disk"),
+                (">/dev/nvme", "writes to a disk"),
+            ]),
+            pipe_interpreters: strings(&[
+                "sh",
+                "bash",
+                "zsh",
+                "dash",
+                "fish",
+                "ksh",
+                "csh",
+                "tcsh",
+                "eval",
+                "source",
+                ".",
+                "exec",
+                "python",
+                "python3",
+                "perl",
+                "ruby",
+                "node",
+                "php",
+                "powershell",
+                "pwsh",
+            ]),
+            wrappers: strings(&[
+                "xargs", "nohup", "time", "nice", "ionice", "env", "command", "timeout", "watch",
+                "stdbuf", "setsid",
+            ]),
+            secret_markers: strings(&[
+                ".ssh",
+                "id_rsa",
+                "id_ed25519",
+                ".gnupg",
+                ".aws",
+                ".kube",
+                "/etc/shadow",
+                "/etc/sudoers",
+                ".netrc",
+                ".pgpass",
+                ".git-credentials",
+                ".npmrc",
+                ".pypirc",
+                ".env",
+                "credential",
+                "secret",
+                "token",
+                "wallet",
+                "keychain",
+                "private",
+            ]),
+        }
+    }
+}
+
+impl CommandOptions {
+    fn contains(list: &[String], name: &str) -> bool {
+        list.iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    /// Is the command on the read-only list?
+    pub fn is_safe(&self, name: &str) -> bool {
+        Self::contains(&self.safe, name)
+    }
+
+    /// Why the command is always dangerous (`None` = it is not on the list).
+    pub fn danger_reason(&self, name: &str) -> Option<&str> {
+        self.dangerous
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, reason)| reason.as_str())
+    }
+
+    /// Is it an interpreter that must not receive piped data?
+    pub fn is_pipe_interpreter(&self, name: &str) -> bool {
+        Self::contains(&self.pipe_interpreters, name)
+    }
+
+    /// Is it a wrapper (`xargs`, `nohup`...)?
+    pub fn is_wrapper(&self, name: &str) -> bool {
+        Self::contains(&self.wrappers, name)
+    }
+
+    /// Does the word look like a path or a name that holds secrets?
+    pub fn looks_secret(&self, word: &str) -> bool {
+        let word = word.to_lowercase();
+        self.secret_markers
+            .iter()
+            .any(|m| !m.is_empty() && word.contains(&m.to_lowercase()))
     }
 }
 
@@ -222,6 +479,11 @@ pub struct LLMOptions {
     /// Chat compession temperature.
     pub compress_temperature: f32,
 
+    /// Fallback model: tried once when the main model keeps failing with retryable errors
+    /// (empty = no fallback). The provider, base URL and key are shared with `completions`.
+    #[serde(default)]
+    pub fallback_model: String,
+
     /// Completions provider options.
     pub completions: Options,
     /// Embeddings provider options.
@@ -241,6 +503,7 @@ impl Default for LLMOptions {
             skill_temperature: 0.2,
             compress_temperature: 0.4,
 
+            fallback_model: String::new(),
             completions: Options::openai()
                 .env_var("ROUTERAI_API_KEY")
                 .base_url("https://routerai.ru/api")
@@ -321,6 +584,11 @@ pub struct ContextOptions {
     pub dialog_map_turns: usize,
     /// Maximum characters per side (user / assistant) of one dialog map line.
     pub dialog_map_chars: usize,
+    /// Fold turns that left the dialog map into a rolling summary (a background LLM call with
+    /// `llm.compress_prompt`) once this many new turns have dropped out. `0` = off.
+    pub summary_every_turns: usize,
+    /// Character limit of the rolling summary.
+    pub summary_max_chars: usize,
 }
 
 impl Default for ContextOptions {
@@ -335,6 +603,8 @@ impl Default for ContextOptions {
             facts_max_chars: 800,
             dialog_map_turns: 30,
             dialog_map_chars: 160,
+            summary_every_turns: 10,
+            summary_max_chars: 1200,
         }
     }
 }
@@ -383,10 +653,26 @@ pub struct Config {
     pub server: ServerOptions,
     /// Execution control options for assistant runs.
     pub execution: ExecutionOptions,
+    /// Command lists of the script safety check.
+    pub command: CommandOptions,
     /// JavaScript runtime options.
     pub runtime: RuntimeOptions,
     /// LLM prompts & provider options.
     pub llm: LLMOptions,
     /// RAG memory and context settings.
     pub context: ContextOptions,
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn markers(items: &[(&str, &str)]) -> Vec<Marker> {
+    items
+        .iter()
+        .map(|(pattern, reason)| Marker {
+            pattern: (*pattern).to_owned(),
+            reason: (*reason).to_owned(),
+        })
+        .collect()
 }
