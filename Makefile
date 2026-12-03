@@ -4,7 +4,7 @@ SHELL := /bin/bash
 SERVER_PORT ?= 7878
 INSTALL_DIR ?= /usr/local/bin
 
-.PHONY: stop build install install-agents install-agent install-all prepare
+.PHONY: stop check build install install-agents install-agent install-all prepare
 
 AGENT_ARG := $(word 2,$(MAKECMDGOALS))
 AGENT_NAME := $(if $(name),$(name),$(if $(filter-out install-agent,$(AGENT_ARG)),$(AGENT_ARG),))
@@ -45,10 +45,17 @@ check: prepare
 	@[[ -f Cargo.toml ]]              || { echo "  ✗ Cargo.toml not found" >&2; exit 1; }
 	@printf "  \033[32m✓\033[0m Environment ready\n"
 
-# 3. Building with Cargo
+# 3. Building kernel/non-agent crates with Cargo
 build: check
-	@printf "\n\033[1mBuilding binaries\033[0m\n"
-	cargo build --release
+	@printf "\n\033[1mBuilding kernel binaries\033[0m\n"
+	@METADATA="$$(cargo metadata --format-version=1 --no-deps)"; \
+	ROOT_DIR="$$(jq -r '.workspace_root' <<< "$$METADATA")"; \
+	EXCLUDED_PKGS=$$(jq -r --arg root "$$ROOT_DIR" '.packages[] | select((.manifest_path | ltrimstr($$root + "/")) | startswith("agents/")) | .name' <<< "$$METADATA"); \
+	EXCLUDE_ARGS=(); \
+	for pkg in $$EXCLUDED_PKGS; do \
+		EXCLUDE_ARGS+=(--exclude "$$pkg"); \
+	done; \
+	cargo build --release --workspace "$${EXCLUDE_ARGS[@]}"
 	@printf "  \033[32m✓\033[0m Compilation completed\n"
 
 # 4. Installing kernel in system
@@ -57,11 +64,16 @@ install: stop build
 	@if [[ -w "$(INSTALL_DIR)" ]]; then \
 		INSTALL_CMD="install"; \
 	else \
-		echo "  ℹ No write access to $(INSTALL_DIR), using sudo"; \
 		INSTALL_CMD="sudo install"; \
 	fi; \
 	METADATA="$$(cargo metadata --format-version=1 --no-deps)"; \
-	BINARIES=$$(jq -r '.packages[].targets[] | select(.kind | any(. == "bin")) | .name' <<< "$$METADATA"); \
+	ROOT_DIR="$$(jq -r '.workspace_root' <<< "$$METADATA")"; \
+	BINARIES=$$(jq -r --arg root "$$ROOT_DIR" ' \
+		.packages[] \
+		| select(((.manifest_path | ltrimstr($$root + "/")) | startswith("agents/")) | not) \
+		| .targets[] \
+		| select(.kind | any(. == "bin")) \
+		| .name' <<< "$$METADATA"); \
 	for bin in $$BINARIES; do \
 		src="target/release/$$bin"; \
 		if [[ -f "$$src" ]]; then \
@@ -89,7 +101,6 @@ install-agent: prepare
 	if [[ -w "$(INSTALL_DIR)" ]]; then \
 		INSTALL_CMD="install"; \
 	else \
-		echo "  ℹ No write access to $(INSTALL_DIR), using sudo"; \
 		INSTALL_CMD="sudo install"; \
 	fi; \
 	printf "\n\033[1mBuilding agent: $(AGENT_NAME)\033[0m\n"; \
@@ -115,8 +126,7 @@ install-agent: prepare
 			echo "  ✗ Binary missing: $$src" >&2; \
 			exit 1; \
 		fi; \
-	done; \
-	printf "\033[32m✓\033[0m Agent $(AGENT_NAME) updated successfully\n"
+	done;
 
 # 6. Installing all agents
 install-agents: prepare
