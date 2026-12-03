@@ -33,8 +33,7 @@ atoman = { version = "0.15.2", features = ["full"] }
 macron = { version = "0.8.1", features = ["full"] }
 rigging = { version = "0.8.0", features = ["full"] }
 pearce = { version = "0.11.0", features = ["full"] }
-# anylm = { version = "0.7.0", features = ["full"] }
-anylm = { path = "../crates/anylm", features = ["full"] }
+anylm = { version = "0.8.0", features = ["full"] }
 cistern = { version = "0.7.0", features = ["full"] }
 
 serde = { version = "1.0.228", features = ["derive"] }
