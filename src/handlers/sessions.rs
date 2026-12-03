@@ -1,6 +1,8 @@
 use crate::{prelude::*, user::Session};
 
-use osy_share::{RemoveQuery, RenameQuery, SessionId, SessionInfo, SetQuery};
+use osy_share::{
+    ClearQuery, CompactQuery, NoteQuery, RenameQuery, ScopeQuery, SessionId, SessionInfo,
+};
 
 /// Returns the active session or early-returns an error response.
 macro_rules! session {
@@ -110,12 +112,17 @@ pub async fn handle_session_rename(
     }
 }
 
-/// Completely clears the session message history
+/// API: Clears the session message history (`full`: the session notes too).
 #[log(sid = %sid)]
-pub async fn handle_session_clear(Paths(sid): Paths<SessionId>) -> Response {
+pub async fn handle_session_clear(
+    Paths(sid): Paths<SessionId>,
+    query: Json<ClearQuery>,
+) -> Response {
+    let ClearQuery { full } = query.0;
+
     if let Some(session_shared) = Session::get(&sid) {
         info!("Waiting for session lock...");
-        let res = session_shared.lock().await.clear().await;
+        let res = session_shared.lock().await.clear(full).await;
 
         if let Err(e) = res {
             error!("Failed to clear session {sid}: {e}");
@@ -126,6 +133,29 @@ pub async fn handle_session_clear(Paths(sid): Paths<SessionId>) -> Response {
     }
 
     Response::ok()
+}
+
+/// API: Deletes old messages: only the last `keep` pairs stay (`full`: the session notes are deleted too).
+#[log(sid = %sid)]
+pub async fn handle_session_compact(
+    Paths(sid): Paths<SessionId>,
+    query: Json<CompactQuery>,
+) -> Response {
+    let CompactQuery { keep, full } = query.0;
+    let keep = keep.unwrap_or(Config::get().execution.preserve_pairs);
+
+    let session_shared = session!(sid);
+
+    info!("Waiting for session lock...");
+    let res = session_shared.lock().await.compact(keep, full).await;
+
+    match res {
+        Ok(result) => Response::ok().json(&result),
+        Err(e) => {
+            error!("Failed to compact session {sid}: {e}");
+            Response::error().text(e.to_string())
+        }
+    }
 }
 
 /// API: Completely removes user session from memory and disk.
@@ -172,154 +202,20 @@ pub async fn handle_session_clone(Paths(sid): Paths<SessionId>) -> Response {
     }
 }
 
-// --- LOCAL SESSION RULES HANDLERS ---
+// --- SESSION NOTES HANDLERS (the model's notebook, visible and editable by the user) ---
 
-/// API: Lists active rules (global + local) for a session.
-#[log(sid = %sid)]
-pub async fn handle_session_rules_list(Paths(sid): Paths<SessionId>) -> Response {
-    let session_shared = session!(sid);
-
-    info!("Waiting for session lock...");
-    let rules_res = {
-        let session = session_shared.lock().await;
-        info!("Acquired session lock. Listing session rules...");
-        let res = session.load_rules().await;
-        info!("Rules listed. Releasing lock...");
-        res
-    };
-
-    match rules_res {
-        Ok(rules) => {
-            info!("Finished listing rules for session {sid}");
-            Response::ok().json(&rules)
-        }
-        Err(e) => {
-            error!("Failed to list rules for session {sid}: {e}");
-            Response::error().text(e.to_string())
-        }
-    }
-}
-
-/// API: Adds or updates rule in the session or global context.
-#[log(sid = %sid)]
-pub async fn handle_session_rules_set(
-    Paths(sid): Paths<SessionId>,
-    query: Json<SetQuery>,
-) -> Response {
-    let SetQuery { id, text } = query.0;
-    info!("Setting rule (id: {id:?})...");
-
-    let session_shared = session!(sid);
-
-    info!("Waiting for session lock...");
-    let save_res = {
-        let session = session_shared.lock().await;
-        info!("Acquired session lock...");
-
-        if let Some(ref rule_id) = id {
-            info!("Removing existing rule `{rule_id}` before overwrite...");
-            if let Err(e) = session.remove_rule(*rule_id).await {
-                warn!("Failed to remove existing rule `{rule_id}`: {e}");
-            }
-        }
-
-        info!("Saving rule...");
-        let res = session.save_rule(id, text, false).await;
-        info!("Rule saved. Releasing lock...");
-        res
-    };
-
-    match save_res {
-        Ok(rule) => {
-            info!("Rule set successfully");
-            Response::ok().json(&rule)
-        }
-        Err(e) => {
-            error!("Failed to set rule for session {sid}: {e}");
-            Response::error().text(e.to_string())
-        }
-    }
-}
-
-/// API: Removes rule from the active session context by ID.
-#[log(sid = %sid)]
-pub async fn handle_session_rules_remove(
-    Paths(sid): Paths<SessionId>,
-    query: Json<RemoveQuery>,
-) -> Response {
-    let rule_id = query.0.id;
-    info!("Removing rule `{rule_id}`...");
-
-    let session_shared = session!(sid);
-
-    info!("Waiting for session lock...");
-    let remove_res = {
-        let session = session_shared.lock().await;
-        info!("Acquired session lock. Removing rule `{rule_id}`...");
-        let res = session.remove_rule(rule_id.clone()).await;
-        info!("Remove operation finished. Releasing lock...");
-        res
-    };
-
-    match remove_res {
-        Ok(deleted) => {
-            if deleted {
-                info!("Rule `{rule_id}` removed successfully");
-                Response::ok().text("Rule removed successfully")
-            } else {
-                warn!("Rule `{rule_id}` not found");
-                Response::error().text(format!("Rule `{rule_id}` not found"))
-            }
-        }
-        Err(e) => {
-            error!("Failed to remove rule `{rule_id}` for session {sid}: {e}");
-            Response::error().text(e.to_string())
-        }
-    }
-}
-
-/// API: Clears only local rules for a session.
-#[log(sid = %sid)]
-pub async fn handle_session_rules_clear(Paths(sid): Paths<SessionId>) -> Response {
-    info!("Requesting clear_local_rules...");
-
-    let session_shared = session!(sid);
-
-    info!("Waiting for session lock...");
-    let clear_res = {
-        let session = session_shared.lock().await;
-        info!("Acquired session lock. Clearing local rules...");
-        let res = session.clear_rules().await;
-        info!("Local rules cleared. Releasing lock...");
-        res
-    };
-
-    match clear_res {
-        Ok(_) => {
-            info!("Local session rules cleared successfully");
-            Response::ok().text("Local session rules cleared successfully")
-        }
-        Err(e) => {
-            error!("Failed to clear local rules for session {sid}: {e}");
-            Response::error().text(e.to_string())
-        }
-    }
-}
-
-// --- SESSION NOTES HANDLERS (the model's scratchpad, visible and editable by the user) ---
-
-/// API: Lists the model's notes of the session.
+/// API: Lists the notes: this session's and the globally pinned ones.
 #[log(sid = %sid)]
 pub async fn handle_session_notes_list(Paths(sid): Paths<SessionId>) -> Response {
     let session_shared = session!(sid);
 
     let notes_res = {
         let session = session_shared.lock().await;
-        session.load_notes().await
+        session.notes_view().await
     };
 
     match notes_res {
-        Ok(notes) => Response::ok().json(&notes.items),
+        Ok(view) => Response::ok().json(&view),
         Err(e) => {
             error!("Failed to list notes for session {sid}: {e}");
             Response::error().text(e.to_string())
@@ -327,45 +223,86 @@ pub async fn handle_session_notes_list(Paths(sid): Paths<SessionId>) -> Response
     }
 }
 
-/// API: Removes one note by ID.
+/// API: Removes one note by ID (`global`: from the global notebook). The user may remove pinned notes.
 #[log(sid = %sid)]
 pub async fn handle_session_notes_remove(
     Paths(sid): Paths<SessionId>,
-    query: Json<RemoveQuery>,
+    query: Json<NoteQuery>,
 ) -> Response {
-    let Ok(note_id) = u16::try_from(query.0.id) else {
-        return Response::error().text(format!("Note `{}` not found", query.0.id));
-    };
-
+    let NoteQuery { id, global } = query.0;
     let session_shared = session!(sid);
 
     let remove_res = {
         let session = session_shared.lock().await;
-        session.remove_note(note_id).await
+        session.remove_note(id, global).await
     };
 
     match remove_res {
         Ok(true) => Response::ok().text("Note removed successfully"),
-        Ok(false) => Response::error().text(format!("Note `{note_id}` not found")),
+        Ok(false) => Response::error().text(format!("Note `{id}` not found")),
         Err(e) => {
-            error!("Failed to remove note {note_id} for session {sid}: {e}");
+            error!("Failed to remove note {id} for session {sid}: {e}");
             Response::error().text(e.to_string())
         }
     }
 }
 
-/// API: Removes all notes of the session.
+/// API: Pins a note: the model cannot drop it (`global`: moves it to the notebook of all sessions).
 #[log(sid = %sid)]
-pub async fn handle_session_notes_clear(Paths(sid): Paths<SessionId>) -> Response {
+pub async fn handle_session_notes_pin(
+    Paths(sid): Paths<SessionId>,
+    query: Json<NoteQuery>,
+) -> Response {
+    let NoteQuery { id, global } = query.0;
+    let session_shared = session!(sid);
+
+    let res = {
+        let session = session_shared.lock().await;
+        session.pin_note(id, global).await
+    };
+
+    match res {
+        Ok(msg) => Response::ok().text(msg),
+        Err(e) => Response::error().text(e.to_string()),
+    }
+}
+
+/// API: Unpins a note (`global`: the global note becomes an ordinary note of this session).
+#[log(sid = %sid)]
+pub async fn handle_session_notes_unpin(
+    Paths(sid): Paths<SessionId>,
+    query: Json<NoteQuery>,
+) -> Response {
+    let NoteQuery { id, global } = query.0;
+    let session_shared = session!(sid);
+
+    let res = {
+        let session = session_shared.lock().await;
+        session.unpin_note(id, global).await
+    };
+
+    match res {
+        Ok(msg) => Response::ok().text(msg),
+        Err(e) => Response::error().text(e.to_string()),
+    }
+}
+
+/// API: Removes all notes of one notebook (the session's by default, `global`: the global one).
+#[log(sid = %sid)]
+pub async fn handle_session_notes_clear(
+    Paths(sid): Paths<SessionId>,
+    query: Json<ScopeQuery>,
+) -> Response {
+    let ScopeQuery { global } = query.0;
     let session_shared = session!(sid);
 
     let clear_res = {
         let session = session_shared.lock().await;
-        session.clear_notes().await
+        session.clear_notes(global).await
     };
 
     match clear_res {
-        Ok(_) => Response::ok().text("Session notes cleared successfully"),
+        Ok(_) => Response::ok().text("Notes cleared successfully"),
         Err(e) => {
             error!("Failed to clear notes for session {sid}: {e}");
             Response::error().text(e.to_string())

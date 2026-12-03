@@ -82,7 +82,7 @@ Vector top-N plus exact word matches (names, versions, models) fused with RRF (`
 
 - A **relative window** (`fact_margin`, default 0.12 below the best hit) plus a soft absolute minimum (`fact_similarity`, cosine).
 - A limit by **character budget** (`facts_max_chars`, 800) and by count (`search_limit`).
-- **Short IDs** (`#n`) in search results; the rules and facts blocks of the prompt carry no IDs at all.
+- **Short IDs** (`#n`) in search results; the facts block of the prompt carries no IDs at all.
 
 ## 7. Lossless deduplication
 

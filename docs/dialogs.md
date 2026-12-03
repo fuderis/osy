@@ -57,8 +57,8 @@ A built-in tool for the orchestrator and for skills (`src/builtin/ask_user.rs`).
 Results are plain text for the model (`The user answered: YES.`, `The user selected: …`, `The user did not answer in time…`).
 Timeout: 300 s. Problems (bad arguments, a failed dialog) are results too, never failures.
 
-**Gating.** A question gates everything else planned in the same step: if the model calls `ask_user` together with `use_skill`,
-`js_eval` or `run_script`, those calls are *not executed* and receive "Not executed: ask_user was called in the same step…" (both in the
+**Gating.** A question gates everything else planned in the same step: if the model calls `ask_user` together with `use_skill` or
+`run_script`, those calls are *not executed* and receive "Not executed: ask_user was called in the same step…" (both in the
 orchestrator and in skills). This keeps "confirm, then delete" from turning into "delete while asking". Several dialogs are shown
 one at a time (a global lock), also when parallel skills ask at once.
 

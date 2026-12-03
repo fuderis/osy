@@ -69,3 +69,50 @@ pub struct FactProbe {
     /// Lexical match strength (0..=1).
     pub lexical: f32,
 }
+
+/// A note in one of the two notebooks: the session's or the global one (`-g`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteQuery {
+    pub id: u16,
+    /// `true`: the global notebook (for `pin` it means "pin globally").
+    #[serde(default)]
+    pub global: bool,
+}
+
+/// Which notebook a command is about.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScopeQuery {
+    /// `true`: the global notebook.
+    #[serde(default)]
+    pub global: bool,
+}
+
+/// `/clear [-f]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearQuery {
+    /// Also delete the session notes.
+    #[serde(default)]
+    pub full: bool,
+}
+
+/// `/compact [n] [-f]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactQuery {
+    /// How many last pairs to keep (`None` = `execution.preserve_pairs`).
+    #[serde(default)]
+    pub keep: Option<usize>,
+    /// Also delete the session notes.
+    #[serde(default)]
+    pub full: bool,
+}
+
+/// Result of `/compact`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactResult {
+    /// Pairs that were deleted.
+    pub removed: usize,
+    /// Pairs that are left.
+    pub kept: usize,
+    /// The session notes were deleted too.
+    pub notes_cleared: bool,
+}

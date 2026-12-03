@@ -101,9 +101,10 @@ where
                                 Dialog::Script {
                                     id,
                                     code,
-                                    use_sudo,
                                     needs_confirm,
                                 } => {
+                                    let use_sudo = super::uses_sudo(&code);
+
                                     // 1. the user sees the script and decides. `needs_confirm`
                                     // is `false` only for a sender that has already asked the
                                     // user itself (`Dialog::confirmed_script`, agents). Otherwise
@@ -111,7 +112,7 @@ where
                                     // read-only scripts run silently, everything else (and
                                     // anything dangerous) asks. The model's `run_script` always
                                     // sends `true`: it cannot skip the check.
-                                    let assessment = utils::assess(&code, use_sudo);
+                                    let assessment = utils::assess(&code);
                                     let mode = Config::get().execution.script_confirm;
                                     let mut approved = true;
                                     if needs_confirm && utils::needs_confirmation(mode, &assessment) {

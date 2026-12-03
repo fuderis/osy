@@ -5,8 +5,11 @@ use anylm::{
     api::{Message, Messages},
     completions::{Chunk, Completions},
 };
-use cistern::{Storage, gen_id};
-use osy_share::{SessionId, SessionInfo, SessionMetadata, SessionNotes, UserRule};
+use cistern::Storage;
+use osy_share::{
+    CompactResult, GLOBAL_NOTES_MAX, NotesView, Push, SessionId, SessionInfo, SessionMetadata,
+    SessionNotes,
+};
 
 pub type SharedSession = Arc<Mutex<Session>>;
 pub type MessagePair = (Message, Message);
@@ -21,26 +24,12 @@ pub enum Key {
     Message(usize),
     /// The model's working notes (see `SessionNotes`).
     Notes,
-    /// Rolling summary of the turns that left the dialog map.
-    Summary,
 }
 
-/// Rolling summary of the oldest turns.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SessionSummary {
-    /// The summary covers turns `0..upto`.
-    pub upto: usize,
-    pub text: String,
-}
-
-/// Input of one summarization run.
-struct CompressJob {
-    epoch: u64,
-    /// Turns `0..to` will be covered after the run.
-    to: usize,
-    previous: String,
-    lines: Vec<String>,
-}
+/// After how many exchanges the session gets an automatic label.
+const LABEL_AFTER_PAIRS: usize = 2;
+/// Longest automatic label (characters).
+const LABEL_MAX_CHARS: usize = 60;
 
 /// User session manager.
 pub struct Session {
@@ -56,12 +45,8 @@ pub struct Session {
     pub metadata: SessionMetadata,
     /// Rendered dialog map lines (lazy cache: `(max_chars, lines)`, one line per turn pair).
     dialog_lines: Option<(usize, Vec<String>)>,
-    /// Rolling summary of the turns that left the dialog map.
-    summary: Option<SessionSummary>,
-    /// A summarization run is in progress.
-    compressing: bool,
-    /// Incremented by `clear`: a summarization that started before it must not be stored.
-    epoch: u64,
+    /// An automatic label was already requested in this activation (a failed one is not retried).
+    label_attempted: bool,
 }
 
 impl Session {
@@ -131,12 +116,6 @@ impl Session {
                 }
             };
 
-            let summary = table
-                .read::<_, SessionSummary>(Key::Summary)
-                .await
-                .ok()
-                .flatten();
-
             let this = Arc::new(Mutex::new(Self {
                 id: sid,
                 info: info.clone(),
@@ -144,9 +123,7 @@ impl Session {
                 user_id: uid,
                 metadata,
                 dialog_lines: None,
-                summary,
-                compressing: false,
-                epoch: 0,
+                label_attempted: false,
             }));
 
             user.sessions.insert(sid, this.clone());
@@ -385,24 +362,7 @@ impl Session {
 
         let mut out = String::from("Dialog map ([ID] User -> Assistant):\n");
         if start > 0 {
-            match &self.summary {
-                Some(summary) if summary.upto > 0 && !summary.text.trim().is_empty() => {
-                    let effective_upto = summary.upto.min(available_end);
-                    out.push_str(&format!(
-                        "Summary of turns 0..{}:\n{}\n",
-                        effective_upto - 1,
-                        summary.text.trim()
-                    ));
-                    if effective_upto < start {
-                        out.push_str(&format!(
-                            "(turns {}..{} omitted)\n",
-                            effective_upto,
-                            start - 1
-                        ));
-                    }
-                }
-                _ => out.push_str(&format!("(turns 0..{} omitted)\n", start - 1)),
-            }
+            out.push_str(&format!("(turns 0..{} omitted)\n", start - 1));
         }
         for line in lines[start..available_end].iter().filter(|l| !l.is_empty()) {
             out.push_str(line);
@@ -451,9 +411,12 @@ impl Session {
     }
 
     /// Clears session messages and resets metadata counters.
+    ///
+    /// The notes stay unless `full` (the user's `/clear -f`): they are the working memory of the
+    /// session, not part of the history. Globally pinned notes are never touched.
     #[log(sid = %self.id)]
-    pub async fn clear(&mut self) -> Result<()> {
-        info!("[Session] Clearing message history...");
+    pub async fn clear(&mut self, full: bool) -> Result<()> {
+        info!("[Session] Clearing message history (full: {full})...");
 
         let table_name = str!(self.id);
         let table = self.kv_db.open_table(&table_name).await?;
@@ -467,18 +430,68 @@ impl Session {
             ..Default::default()
         };
         self.dialog_lines = None;
-        self.summary = None;
-        self.epoch += 1;
+        // the session starts over: it may get a new label
+        self.label_attempted = false;
 
         table.write(Key::Metadata, self.metadata.clone()).await?;
-        table.write(Key::Summary, SessionSummary::default()).await?;
         table.flush().await?;
 
-        self.clear_notes().await?;
+        if full {
+            self.clear_notes(false).await?;
+        }
 
         info!("[Session] Message history has been cleared.");
 
         Ok(())
+    }
+
+    /// Deletes old messages: only the last `keep` pairs stay (renumbered from 0).
+    ///
+    /// The title and the notes stay unless `full` (the user's `/compact -f` deletes the session notes).
+    /// The kept pairs are written first and the count is updated before the tail is removed, so an
+    /// interruption never loses the pairs that must survive.
+    #[log(sid = %self.id, keep = keep)]
+    pub async fn compact(&mut self, keep: usize, full: bool) -> Result<CompactResult> {
+        let count = self.metadata.message_count;
+        let keep = keep.min(count);
+        info!("[Session] Compacting: {count} pairs -> last {keep} (full: {full})...");
+
+        let mut removed = 0;
+        let mut kept = count;
+
+        if count > keep {
+            let pairs = self.read_last_pairs(keep).await?;
+
+            let table_name = str!(self.id);
+            let table = self.kv_db.open_table(&table_name).await?;
+
+            for (i, pair) in pairs.iter().enumerate() {
+                table.write(Key::Message(i), pair.clone()).await?;
+            }
+
+            kept = pairs.len();
+            removed = count - kept;
+            self.metadata.message_count = kept;
+            self.dialog_lines = None;
+            table.write(Key::Metadata, self.metadata.clone()).await?;
+
+            for i in kept..count {
+                table.remove(Key::Message(i)).await?;
+            }
+            table.flush().await?;
+        }
+
+        if full {
+            self.clear_notes(false).await?;
+        }
+
+        info!("[Session] Compacted: {removed} pair(s) removed, {kept} kept.");
+
+        Ok(CompactResult {
+            removed,
+            kept,
+            notes_cleared: full,
+        })
     }
 }
 
@@ -488,84 +501,16 @@ impl Session {
         UserState::get_or_init(self.user_id).await
     }
 
-    /// Saves user rule to session (local or global).
-    pub async fn save_rule(
-        &self,
-        id: Option<u64>,
-        text: String,
-        is_global: bool,
-    ) -> Result<UserRule> {
-        if is_global {
-            self.user().await?.save_rule(id, text).await
-        } else {
-            let rule_id = id.unwrap_or_else(gen_id);
-            let rule = UserRule {
-                id: rule_id,
-                text,
-                is_global: false,
-                created_at: Utc::now(),
-            };
-
-            let table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-            table.write(rule_id, rule.clone()).await?;
-            table.flush().await?;
-
-            Ok(rule)
-        }
+    /// The user's custom prompt (empty = none): it is read on every request.
+    pub async fn user_prompt(&self) -> Result<String> {
+        self.user().await?.load_prompt().await
     }
+}
 
-    /// Reads user rule by ID.
-    pub async fn read_rule(&self, id: u64) -> Result<Option<UserRule>> {
-        let local_table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-        if let Some(rule) = local_table.read::<_, UserRule>(id).await? {
-            return Ok(Some(rule));
-        }
-
-        let user = self.user().await?;
-        let global_table = user.kv_db.open_table(RULES_TABLE_NAME).await?;
-        global_table
-            .read::<_, UserRule>(id)
-            .await
-            .map_err(Into::into)
-    }
-
-    /// Removes user rule by ID.
-    pub async fn remove_rule(&self, id: u64) -> Result<bool> {
-        let local_table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-        if local_table.read::<_, UserRule>(id).await?.is_some() {
-            local_table.remove(id).await?;
-            local_table.flush().await?;
-            return Ok(true);
-        }
-
-        self.user().await?.remove_rule(id).await
-    }
-
-    /// Loads all user's rules (global + local).
-    pub async fn load_rules(&self) -> Result<Vec<UserRule>> {
-        let mut rules = self.user().await?.load_rules().await?;
-
-        let local_table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-        if let Ok(local_rules) = local_table.read_all::<u64, UserRule>().await {
-            rules.extend(local_rules.into_iter().map(|r| r.1));
-        }
-
-        Ok(rules)
-    }
-
-    /// Removes all local session's rules.
-    pub async fn clear_rules(&self) -> Result<()> {
-        let table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-        table.clear().await?;
-        table.flush().await?;
-
-        Ok(())
-    }
-
-    /// Removes all user's rules.
-    pub async fn clear_all_rules(&self) -> Result<()> {
-        self.user().await?.clear_rules().await
-    }
+/// "Note `3` not found." for the user.
+fn note_not_found(id: u16, global: bool) -> crate::prelude::DynError {
+    let prefix = if global { "g" } else { "" };
+    Error::Custom(format!("Note `{prefix}{id}` not found.")).into()
 }
 
 impl Session {
@@ -589,8 +534,21 @@ impl Session {
         Ok(())
     }
 
-    /// Applies the model's `notes` call. Returns the text for the model and whether the notebook
-    /// overflowed (overflow is an answer for the model, not an error).
+    /// Loads the user's globally pinned notes.
+    pub async fn load_global_notes(&self) -> Result<SessionNotes> {
+        self.user().await?.load_global_notes().await
+    }
+
+    /// Both notebooks (for the user's `/notes list`).
+    pub async fn notes_view(&self) -> Result<NotesView> {
+        Ok(NotesView {
+            session: self.load_notes().await?.items,
+            global: self.load_global_notes().await?.items,
+        })
+    }
+
+    /// Applies the model's `notes` call (pinned notes cannot be dropped by it). Returns the text for
+    /// the model and whether the notebook overflowed (overflow is an answer for the model, not an error).
     pub async fn apply_notes(&self, add: Vec<String>, drop: &[u64]) -> Result<(String, bool)> {
         let mut notes = self.load_notes().await?;
         let outcome = notes.apply(add, drop);
@@ -600,133 +558,209 @@ impl Session {
         Ok((text, outcome.full))
     }
 
-    /// Removes one note by ID (for the user's `/notes remove`).
-    pub async fn remove_note(&self, id: u16) -> Result<bool> {
-        let mut notes = self.load_notes().await?;
-        let before = notes.items.len();
-        notes.items.retain(|n| n.id != id);
+    /// Removes one note by ID, pinned or not (the user's `/notes remove`). `false` = no such note.
+    pub async fn remove_note(&self, id: u16, global: bool) -> Result<bool> {
+        if global {
+            return self
+                .user()
+                .await?
+                .update_global_notes(|notes| notes.remove(id))
+                .await;
+        }
 
-        if notes.items.len() == before {
+        let mut notes = self.load_notes().await?;
+        if !notes.remove(id) {
             return Ok(false);
         }
         self.save_notes(notes).await?;
         Ok(true)
     }
 
-    /// Removes all notes (IDs are still not reused).
-    pub async fn clear_notes(&self) -> Result<()> {
+    /// Removes all notes of one notebook, pinned ones included (IDs are still not reused).
+    pub async fn clear_notes(&self, global: bool) -> Result<()> {
+        if global {
+            return self
+                .user()
+                .await?
+                .update_global_notes(|notes| notes.clear())
+                .await;
+        }
+
         let mut notes = self.load_notes().await?;
-        notes.items.clear();
+        notes.clear();
         self.save_notes(notes).await
     }
 
-    /// The prompt block with the notes (empty string if there are none).
+    /// Pins a note (the user's `/notes pin`): the model can no longer drop it.
+    ///
+    /// With `global` the note moves to the user's global notebook and applies to every session.
+    /// Returns the message for the user.
+    pub async fn pin_note(&self, id: u16, global: bool) -> Result<String> {
+        let mut notes = self.load_notes().await?;
+
+        if !global {
+            if !notes.set_pinned(id, true) {
+                return Err(note_not_found(id, false));
+            }
+            self.save_notes(notes).await?;
+            return Ok(format!("Note `{id}` pinned: the model cannot drop it."));
+        }
+
+        let Some(note) = notes.take(id) else {
+            return Err(note_not_found(id, false));
+        };
+
+        // the copy is written first: nothing is lost if the next step fails
+        let pushed = self
+            .user()
+            .await?
+            .update_global_notes(|global_notes| global_notes.push_global(&note.text))
+            .await?;
+
+        match pushed {
+            Push::Added(global_id) => {
+                self.save_notes(notes).await?;
+                Ok(format!(
+                    "Note `{id}` pinned globally as `g{global_id}`: it applies to every session."
+                ))
+            }
+            Push::Skipped => {
+                self.save_notes(notes).await?;
+                Ok(format!(
+                    "The same note is already pinned globally: the session copy `{id}` was removed."
+                ))
+            }
+            Push::Full => Err(Error::Custom(format!(
+                "Global pins are full ({GLOBAL_NOTES_MAX}): remove one first (`/notes remove g<id>`)."
+            ))
+            .into()),
+        }
+    }
+
+    /// Unpins a note (the user's `/notes unpin`).
+    ///
+    /// A global note leaves the global notebook and becomes an ordinary note of THIS session.
+    /// Returns the message for the user.
+    pub async fn unpin_note(&self, id: u16, global: bool) -> Result<String> {
+        if !global {
+            let mut notes = self.load_notes().await?;
+            if !notes.set_pinned(id, false) {
+                return Err(note_not_found(id, false));
+            }
+            self.save_notes(notes).await?;
+            return Ok(format!("Note `{id}` unpinned: the model may drop it."));
+        }
+
+        let user = self.user().await?;
+        let global_notes = user.load_global_notes().await?;
+        let Some(note) = global_notes.items.iter().find(|n| n.id == id) else {
+            return Err(note_not_found(id, true));
+        };
+
+        let mut notes = self.load_notes().await?;
+        let moved = notes.push_session(&note.text, false);
+        if moved == Push::Full {
+            return Err(Error::Custom(
+                "The session notes are full: remove a note first, then unpin.".into(),
+            )
+            .into());
+        }
+
+        // the copy is written first: nothing is lost if the next step fails
+        if let Push::Added(_) = moved {
+            self.save_notes(notes).await?;
+        }
+        user.update_global_notes(|global_notes| global_notes.remove(id))
+            .await?;
+
+        Ok(match moved {
+            Push::Added(new_id) => format!(
+                "Note `g{id}` is not global anymore: it is note `{new_id}` of this session now."
+            ),
+            _ => format!("Note `g{id}` is not global anymore (this session already has it)."),
+        })
+    }
+
+    /// The session block of the prompt (empty string if there are no notes).
     pub async fn notes_prompt(&self) -> Result<String> {
         Ok(self.load_notes().await?.prompt_block())
+    }
+
+    /// The block of the globally pinned notes (empty string if there are none).
+    pub async fn global_notes_prompt(&self) -> Result<String> {
+        Ok(self.load_global_notes().await?.global_prompt_block())
     }
 }
 
 impl Session {
-    /// Starts a background summarization of the old turns (see [`Session::compress_history`]).
-    pub fn spawn_compression(shared: &SharedSession) {
-        if Config::get().context.summary_every_turns == 0 {
-            return;
-        }
-
+    /// Starts a background label generation if the session needs one (see [`Session::label`]).
+    pub fn spawn_labeling(shared: &SharedSession) {
         let shared = shared.clone();
         tokio::spawn(async move {
-            if let Err(e) = Session::compress_history(shared).await {
-                warn!("[Summary] Failed to summarize old turns: {e}");
+            if let Err(e) = Session::label(shared).await {
+                warn!("[Label] Failed to label the session: {e}");
             }
         });
     }
 
-    /// Folds the turns that left the dialog map into the rolling summary.
+    /// Gives an untitled session a short label once it has `LABEL_AFTER_PAIRS` exchanges.
     ///
-    /// Runs when `summary_every_turns` new turns have dropped out of the map. The session lock is
-    /// NOT held during the LLM call.
-    pub async fn compress_history(shared: SharedSession) -> Result<()> {
-        let Some(job) = Self::start_compression(&shared).await? else {
+    /// One cheap LLM call without tools; the session lock is NOT held during it. A title that the
+    /// user set (or that appeared meanwhile) is never overwritten. A failed attempt is not repeated
+    /// until the session is activated again.
+    pub async fn label(shared: SharedSession) -> Result<()> {
+        let Some(lines) = Self::start_labeling(&shared).await? else {
             return Ok(());
         };
 
-        let result = Self::summarize(&job).await;
+        let label = Self::generate_label(&lines).await?;
 
         let mut guard = shared.lock().await;
-        guard.compressing = false;
-
-        let text = result?;
-        if guard.epoch != job.epoch {
-            // the history was cleared while we were working
+        if guard.metadata.title.is_some() || guard.metadata.message_count < LABEL_AFTER_PAIRS {
+            // renamed by the user or cleared while we were working
             return Ok(());
         }
-        guard
-            .store_summary(SessionSummary { upto: job.to, text })
-            .await
+        guard.store_title(label).await
     }
 
-    /// Decides whether a summarization is needed and collects its input.
-    async fn start_compression(shared: &SharedSession) -> Result<Option<CompressJob>> {
-        let ctx = &Config::get().context;
+    /// Decides whether a label is needed and collects the first exchanges.
+    async fn start_labeling(shared: &SharedSession) -> Result<Option<Vec<String>>> {
         let mut guard = shared.lock().await;
 
-        if guard.compressing || ctx.summary_every_turns == 0 {
+        if guard.label_attempted
+            || guard.metadata.title.is_some()
+            || guard.metadata.message_count < LABEL_AFTER_PAIRS
+        {
             return Ok(None);
         }
+        guard.label_attempted = true;
 
-        let count = guard.metadata.message_count;
-        let to = count.saturating_sub(ctx.dialog_map_turns.max(1));
-        let from = guard.summary.as_ref().map(|s| s.upto).unwrap_or(0);
-        if to < from + ctx.summary_every_turns {
-            return Ok(None);
-        }
-
-        let mut lines = Vec::with_capacity(to - from);
-        for index in from..to {
+        let mut lines = Vec::with_capacity(LABEL_AFTER_PAIRS);
+        for index in 0..LABEL_AFTER_PAIRS {
             if let Some(pair) = guard.read_pair(index).await? {
-                lines.push(dialog_line(index, &pair, 400));
+                lines.push(dialog_line(index, &pair, 300));
             }
         }
 
-        guard.compressing = true;
-        Ok(Some(CompressJob {
-            epoch: guard.epoch,
-            to,
-            previous: guard
-                .summary
-                .as_ref()
-                .map(|s| s.text.clone())
-                .unwrap_or_default(),
-            lines,
-        }))
+        Ok((!lines.is_empty()).then_some(lines))
     }
 
-    /// One LLM call: merges the previous summary with the new turns.
-    async fn summarize(job: &CompressJob) -> Result<String> {
+    /// One LLM call: a short label from the first exchanges.
+    async fn generate_label(lines: &[String]) -> Result<String> {
         let cfg = Config::get();
-        let max_chars = cfg.context.summary_max_chars.max(200);
 
-        let mut prompt = String::new();
-        if !job.previous.trim().is_empty() {
-            prompt.push_str("Previous summary:\n");
-            prompt.push_str(job.previous.trim());
-            prompt.push_str("\n\n");
-        }
-        prompt.push_str("New turns ([index] user -> assistant):\n");
-        prompt.push_str(&job.lines.join("\n"));
-        prompt.push_str(&format!(
-            "\n\nWrite the updated summary of the whole dialogue, at most {max_chars} characters."
-        ));
-
-        let messages = Messages::new()
+        let prompt = format!(
+            "First messages ([index] user -> assistant):\n{}",
+            lines.join("\n")
+        );
+        let mut messages = Messages::new()
             .message(Message::system(vec![
-                cfg.llm.compress_prompt().to_owned().into(),
+                cfg.llm.label_prompt().to_owned().into(),
             ]))
-            .message(Message::user(vec![prompt.into()]))
-            .wrap();
+            .message(Message::user(vec![prompt.into()]));
 
-        let mut stream = Completions::try_from(cfg.llm.compress_options())?
-            .send(messages)
+        let mut stream = Completions::try_from(cfg.llm.label_options())?
+            .send(&mut messages)
             .await?;
 
         let mut text = String::new();
@@ -736,22 +770,20 @@ impl Session {
             }
         }
 
-        let text: String = text.trim().chars().take(max_chars).collect();
-        if text.is_empty() {
-            return Err(Error::Custom("The model returned an empty summary.".into()).into());
-        }
-        Ok(text)
+        clean_label(&text)
+            .ok_or_else(|| Error::Custom("The model returned an empty label.".into()).into())
     }
 
-    async fn store_summary(&mut self, summary: SessionSummary) -> Result<()> {
+    /// Stores the title in metadata.
+    async fn store_title(&mut self, title: String) -> Result<()> {
         let table_name = str!(self.id);
         let table = self.kv_db.open_table(&table_name).await?;
 
-        table.write(Key::Summary, summary.clone()).await?;
-        table.flush().await?;
+        info!("[Label] Session label: `{title}`");
+        self.metadata.title = Some(title);
 
-        self.summary = Some(summary);
-        info!("[Summary] Rolling summary updated.");
+        table.write(Key::Metadata, self.metadata.clone()).await?;
+        table.flush().await?;
         Ok(())
     }
 }
@@ -776,7 +808,7 @@ impl Session {
         Ok(())
     }
 
-    /// Duplicates session with all message pairs & local rules.
+    /// Duplicates session with all message pairs & notes.
     #[log(sid = %self.id)]
     pub async fn duplicate(&self) -> Result<SessionId> {
         info!("[Session] Cloning session...");
@@ -805,24 +837,11 @@ impl Session {
 
         dst_table.write(Key::Metadata, new_meta.clone()).await?;
 
-        // the model's notes and the rolling summary belong to the conversation: copy them too
+        // the model's notes belong to the conversation: copy them too
         if let Some(notes) = src_table.read::<_, SessionNotes>(Key::Notes).await? {
             dst_table.write(Key::Notes, notes).await?;
         }
-        if let Some(summary) = &self.summary {
-            dst_table.write(Key::Summary, summary.clone()).await?;
-        }
         dst_table.flush().await?;
-
-        let src_rules_table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-        let dst_rules_table = new_kv_db.open_table(RULES_TABLE_NAME).await?;
-
-        if let Ok(local_rules) = src_rules_table.read_all::<u64, UserRule>().await {
-            for (rule_id, rule) in local_rules {
-                dst_rules_table.write(rule_id, rule).await?;
-            }
-            dst_rules_table.flush().await?;
-        }
 
         let new_session = Arc::new(Mutex::new(Self {
             id: new_id,
@@ -831,9 +850,7 @@ impl Session {
             user_id: self.user_id,
             metadata: new_meta,
             dialog_lines: None,
-            summary: self.summary.clone(),
-            compressing: false,
-            epoch: 0,
+            label_attempted: false,
         }));
 
         let user = self.user().await?;
@@ -857,4 +874,66 @@ fn dialog_line(index: usize, pair: &MessagePair, max_chars: usize) -> String {
     let u = utils::truncate_inline(&pair.0.extract_texts().join(" "), max_chars);
     let a = utils::truncate_inline(&pair.1.extract_texts().join(" "), max_chars);
     format!("[{index}] {u} -> {a}")
+}
+
+/// Turns the model's answer into a label: the first line without quotes, markdown and a trailing dot.
+fn clean_label(raw: &str) -> Option<String> {
+    let mut line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    line = line.trim_start_matches(['#', '*', ' ']);
+
+    for prefix in ["title:", "label:", "name:"] {
+        if let Some(head) = line.get(..prefix.len()) {
+            if head.eq_ignore_ascii_case(prefix) {
+                line = line[prefix.len()..].trim();
+                break;
+            }
+        }
+    }
+
+    let line = line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '«' | '»' | '“' | '”'))
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .trim();
+
+    let label: String = line.chars().take(LABEL_MAX_CHARS).collect();
+    let label = label.trim().to_owned();
+    (!label.is_empty()).then_some(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_is_the_first_clean_line() {
+        assert_eq!(
+            clean_label("  Rust async basics.  "),
+            Some("Rust async basics".into())
+        );
+        assert_eq!(
+            clean_label("\"Backup script\"\nbecause ..."),
+            Some("Backup script".into())
+        );
+        assert_eq!(
+            clean_label("Title: «Настройка nginx»"),
+            Some("Настройка nginx".into())
+        );
+        assert_eq!(
+            clean_label("## **Disk cleanup**"),
+            Some("Disk cleanup".into())
+        );
+    }
+
+    #[test]
+    fn empty_label_is_rejected() {
+        assert_eq!(clean_label(""), None);
+        assert_eq!(clean_label(" \n \"\" "), None);
+    }
+
+    #[test]
+    fn label_is_cut_by_chars() {
+        let label = clean_label(&"ы".repeat(LABEL_MAX_CHARS + 30)).unwrap();
+        assert_eq!(label.chars().count(), LABEL_MAX_CHARS);
+    }
 }

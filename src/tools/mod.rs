@@ -1,35 +1,35 @@
-//! Built-in tools: the model's own capabilities (memory, notes, questions, scripts, calculations).
+//! Built-in tools: the model's own capabilities (memory, notes, questions, scripts, web search).
 //!
 //! Not to be confused with *skills*: those are external agents (`osy-*` binaries) reached over IPC.
 //!
 //! # Adding a tool
 //!
-//! 1. Create `builtin/<tool_name>.rs`: an argument struct (`Deserialize + Schema`), an [`Action`]
+//! 1. Create `tools/<tool_name>.rs`: an argument struct (`Deserialize + Schema`), an [`Action`]
 //!    impl (name, description, access) and `async fn run(self, &Ctx) -> Reply`.
 //! 2. Add the type to the `builtin!` list below.
 //!
 //! Parsing, the schema, scopes, dispatch and the "unknown tool" hint are generated from that list.
 
-pub mod apply_notes;
-pub use apply_notes::ApplyNotes;
-
-pub mod ask_user;
-pub use ask_user::AskUser;
+pub mod notes;
+pub use notes::ApplyNotes;
 
 pub mod facts;
 pub use facts::{RememberFact, SearchFact};
 
-pub mod js_eval;
-pub use js_eval::JsEval;
+pub mod history;
+pub use history::ReadHistory;
 
-pub mod read_history;
-pub use read_history::ReadHistory;
+pub mod dialog;
+pub use dialog::AskUser;
 
-pub mod run_script;
-pub use run_script::RunScript;
+pub mod script;
+pub use script::RunScript;
 
-pub mod use_skill;
-pub use use_skill::{SkillOutcome, UseSkill, handle_skill};
+pub mod skill;
+pub use skill::{SkillOutcome, UseSkill, handle_skill};
+
+pub mod search;
+pub use search::WebSearch;
 
 use crate::{prelude::*, user::Session, utils::secrets};
 
@@ -190,12 +190,12 @@ macro_rules! builtin {
 
 builtin! {
     ReadHistory,
-    JsEval,
     RememberFact,
     SearchFact,
     ApplyNotes,
     AskUser,
     RunScript,
+    WebSearch,
 }
 
 /// Schemas of all tools of the orchestrator (built-ins and `use_skill`) with their scopes.

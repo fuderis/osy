@@ -1,8 +1,8 @@
 use crate::prelude::*;
 
 use osy_share::{
-    FactProbe, ListQuery, RemoveQuery, RenameQuery, SearchQuery, SessionId, SessionNote, SetQuery,
-    UserFact, UserRule,
+    ClearQuery, CompactQuery, CompactResult, FactProbe, ListQuery, NoteQuery, NotesView,
+    PromptData, RemoveQuery, RenameQuery, ScopeQuery, SearchQuery, SessionId, SetQuery, UserFact,
 };
 use rigging::{Stylize, style::Align};
 
@@ -19,6 +19,15 @@ pub fn truncate(s: &str, max_len: usize) -> String {
         format!("\"{truncated}...\"")
     } else {
         format!("\"{s}\"")
+    }
+}
+
+/// Parses a note reference: `3` (a session note) or `g3` (a global one); `-g` makes any ID global.
+fn parse_note_ref(payload: &str, global: bool) -> Option<(u16, bool)> {
+    let text = payload.trim();
+    match text.strip_prefix(['g', 'G']) {
+        Some(rest) => rest.trim().parse().ok().map(|id| (id, true)),
+        None => text.parse().ok().map(|id| (id, global)),
     }
 }
 
@@ -107,10 +116,23 @@ pub async fn render_input(
         // evaluate and dispatch slash command instructions
         if trimmed.starts_with('/') {
             let args: Vec<&str> = trimmed.split_whitespace().collect();
-            let is_global = args.iter().any(|&a| a == "-g");
-
             let raw_cmd = args[0].trim_start_matches('/').to_lowercase();
-            let clean_args: Vec<&str> = args[1..].iter().copied().filter(|&a| a != "-g").collect();
+
+            // flags `-g|--global` and `-f|--full` belong to these commands only: in the text of
+            // `/remember`, `/rename` or `/prompt set` they are ordinary words
+            let takes_flags = matches!(
+                raw_cmd.as_str(),
+                "notes" | "note" | "pin" | "unpin" | "clear" | "clean" | "compact"
+            );
+            let is_flag =
+                |a: &str, short: &str, long: &str| takes_flags && (a == short || a == long);
+            let is_global = args[1..].iter().any(|&a| is_flag(a, "-g", "--global"));
+            let is_full = args[1..].iter().any(|&a| is_flag(a, "-f", "--full"));
+            let clean_args: Vec<&str> = args[1..]
+                .iter()
+                .copied()
+                .filter(|&a| !is_flag(a, "-g", "--global") && !is_flag(a, "-f", "--full"))
+                .collect();
 
             // normalize command/sub-command and separate payload
             let (cmd, sub_cmd, payload) = match raw_cmd.as_str() {
@@ -118,6 +140,12 @@ pub async fn render_input(
                 "forget" => (
                     "facts".to_string(),
                     "remove".to_string(),
+                    clean_args.join(" "),
+                ),
+                "pin" => ("notes".to_string(), "pin".to_string(), clean_args.join(" ")),
+                "unpin" => (
+                    "notes".to_string(),
+                    "unpin".to_string(),
                     clean_args.join(" "),
                 ),
                 _ => {
@@ -146,10 +174,25 @@ pub async fn render_input(
                     let cmds = [
                         ("help", "Show this help message."),
                         ("new", "Start a new clear session."),
-                        ("clear", "Clear remote chat history."),
+                        (
+                            "clear [-f|--full]",
+                            "Clear chat history (-f: and the session notes).",
+                        ),
+                        (
+                            "compact [n] [-f|--full]",
+                            "Delete old messages, keep the last n pairs (default: preserve_pairs).",
+                        ),
                         ("clone", "Clone the current session."),
                         ("rename <name>", "Rename current session."),
                         ("remove", "Remove/delete current session."),
+                        (
+                            "prompt",
+                            "Edit your custom prompt (sent with every request).",
+                        ),
+                        (
+                            "prompt show | set <text> | clear",
+                            "Show / set / remove it.",
+                        ),
                         ("facts list [count]", "List stored facts."),
                         ("facts add <fact>", "Save a new fact (alias: /remember)."),
                         ("facts search <query>", "Search stored facts."),
@@ -160,17 +203,21 @@ pub async fn render_input(
                         ("facts reindex", "Re-embed all facts (after model change)."),
                         ("facts remove <id>", "Remove fact by ID (alias: /forget)."),
                         ("facts clear", "Purge all facts."),
+                        ("notes list", "Show the session notes and the global pins."),
                         (
-                            "rules list [-g] [count]",
-                            "List active rules (-g for global).",
+                            "notes pin <id> [-g|--global]",
+                            "Pin a note (the model cannot drop it); -g: for all sessions.",
                         ),
-                        ("rules set [-g] <rule>", "Set dynamic behavior rule."),
-                        ("rules remove [-g] <id>", "Remove specific rule by ID."),
-                        ("rules clear [-g]", "Clear defined rules."),
-                        ("notes list", "Show the model's notes of this session."),
-                        ("notes remove <id>", "Remove a note by ID."),
+                        (
+                            "notes unpin <id|gN>",
+                            "Unpin a note (a global one returns to this session).",
+                        ),
+                        ("notes remove <id|gN>", "Remove a note (pinned too)."),
                         ("notes promote <id>", "Turn a note into a long-term fact."),
-                        ("notes clear", "Clear the session notes."),
+                        (
+                            "notes clear [-g]",
+                            "Clear the session notes (-g: the global pins).",
+                        ),
                         ("exit", "Exit the application."),
                     ];
 
@@ -402,181 +449,88 @@ pub async fn render_input(
                     }
                 },
 
-                // memory rules
-                "rules" | "rule" => {
-                    let endpoint_prefix = if is_global {
-                        format!("{base_url}/users/{}", sid.user_id)
-                    } else {
-                        format!("{base_url}/sessions/{sid}")
-                    };
-                    let scope_str = if is_global { "global" } else { "session" };
-
-                    match sub_cmd.as_str() {
-                        "list" => {
-                            let count = clean_args
-                                .get(1)
-                                .and_then(|a| a.parse::<usize>().ok())
-                                .or(Some(20));
-                            let endpoint = format!("{endpoint_prefix}/rules/list");
-
-                            let content = match send_post(
-                                client,
-                                &endpoint,
-                                Some(&ListQuery { count }),
-                            )
-                            .await
-                            {
-                                Ok(res) => match res.json::<Vec<UserRule>>().await {
-                                    Ok(rules) if rules.is_empty() => {
-                                        format!("No active {scope_str} rules found.")
-                                    }
-                                    Ok(rules) => format!(
-                                        "Active {scope_str} rules:\n{}",
-                                        rules
-                                            .iter()
-                                            .map(|r| format!("* [`{}`] {}", r.id, r.text))
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    ),
-                                    Err(e) => format!("Failed to parse JSON response: {e}"),
-                                },
-                                Err(err) => err,
-                            };
-
-                            render_msg(content).await?;
-                            continue;
-                        }
-
-                        "set" | "add" => {
-                            if payload.is_empty() {
-                                render_msg("Usage: /rules set [-g] <rule text>").await?;
-                                continue;
-                            }
-                            let endpoint = format!("{endpoint_prefix}/rules/set");
-                            let query = SetQuery {
-                                id: None,
-                                text: payload.clone(),
-                            };
-
-                            let msg = match send_post(client, &endpoint, Some(&query)).await {
-                                Ok(res) => match res.json::<UserRule>().await {
-                                    Ok(rule) => format!(
-                                        "Applied {scope_str} rule [`{}`]: {}",
-                                        rule.id,
-                                        truncate(&rule.text, 40)
-                                    ),
-                                    Err(_) => format!(
-                                        "Applied {scope_str} rule: {}",
-                                        truncate(&payload, 40)
-                                    ),
-                                },
-                                Err(err) => err,
-                            };
-
-                            render_msg(msg).await?;
-                            continue;
-                        }
-
-                        "remove" | "delete" => {
-                            let rule_id: u64 = match payload.trim().parse() {
-                                Ok(id) => id,
-                                Err(_) => {
-                                    render_msg("Usage: /rules remove [-g] <id>").await?;
-                                    continue;
-                                }
-                            };
-                            let endpoint = format!("{endpoint_prefix}/rules/remove");
-
-                            let msg = match send_post(
-                                client,
-                                &endpoint,
-                                Some(&RemoveQuery { id: rule_id }),
-                            )
-                            .await
-                            {
-                                Ok(_) => format!("Removed {scope_str} rule `{rule_id}`."),
-                                Err(err) => err,
-                            };
-
-                            render_msg(msg).await?;
-                            continue;
-                        }
-
-                        "clear" | "clean" => {
-                            let endpoint = format!("{endpoint_prefix}/rules/clear");
-                            let msg = match send_post::<()>(client, &endpoint, None).await {
-                                Ok(_) => format!("All {scope_str} rules cleared."),
-                                Err(err) => err,
-                            };
-
-                            render_msg(msg).await?;
-                            continue;
-                        }
-
-                        _ => {
-                            render_msg(
-                                "Unknown rules subcommand. Available: list, set, remove, clear",
-                            )
-                            .await?;
-                            continue;
-                        }
-                    }
-                }
-
-                // the model's session notes (transparent: the user sees and edits them)
+                // the model's notebook + the user's pins (transparent: the user sees and edits everything)
                 "notes" | "note" => {
-                    let list_url = format!("{base_url}/sessions/{sid}/notes/list");
+                    let prefix = format!("{base_url}/sessions/{sid}/notes");
+                    let list_url = format!("{prefix}/list");
 
                     let msg = match sub_cmd.as_str() {
                         "list" | "" => match send_post::<()>(client, &list_url, None).await {
-                            Ok(res) => match res.json::<Vec<SessionNote>>().await {
-                                Ok(notes) if notes.is_empty() => {
-                                    "No notes in this session.".to_string()
+                            Ok(res) => match res.json::<NotesView>().await {
+                                Ok(view) if view.session.is_empty() && view.global.is_empty() => {
+                                    "No stored notes found.".to_string()
                                 }
-                                Ok(notes) => format!(
-                                    "Session notes:\n{}",
-                                    notes
-                                        .iter()
-                                        .map(|n| format!("* [`{}`] {}", n.id, n.text))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                ),
+                                Ok(view) => {
+                                    let mut out = String::new();
+                                    if !view.global.is_empty() {
+                                        out.push_str("Pinned globally (all sessions):\n");
+                                        for n in &view.global {
+                                            out.push_str(&format!("* [`g{}`] {}\n", n.id, n.text));
+                                        }
+                                    }
+                                    if !view.session.is_empty() {
+                                        if !out.is_empty() {
+                                            out.push('\n');
+                                        }
+                                        out.push_str("Session notes:\n");
+                                        for n in &view.session {
+                                            let pin = if n.pinned { "`[pinned]` " } else { "" };
+                                            out.push_str(&format!(
+                                                "* [`{}`] {pin}{}\n",
+                                                n.id, n.text
+                                            ));
+                                        }
+                                    }
+                                    out
+                                }
                                 Err(e) => format!("Failed to parse JSON response: {e}"),
                             },
                             Err(err) => err,
                         },
 
-                        "remove" | "delete" => match payload.trim().parse::<u64>() {
-                            Ok(note_id) => {
-                                let endpoint = format!("{base_url}/sessions/{sid}/notes/remove");
-                                match send_post(
-                                    client,
-                                    &endpoint,
-                                    Some(&RemoveQuery { id: note_id }),
-                                )
-                                .await
-                                {
-                                    Ok(_) => format!("Removed note `{note_id}`."),
-                                    Err(err) => err,
-                                }
+                        "pin" | "unpin" | "remove" | "delete" => {
+                            let Some((id, global)) = parse_note_ref(&payload, is_global) else {
+                                let usage = match sub_cmd.as_str() {
+                                    "pin" => "Usage: /notes pin <id> [-g|--global]",
+                                    "unpin" => "Usage: /notes unpin <id> (or gN for a global note)",
+                                    _ => "Usage: /notes remove <id> (or gN for a global note)",
+                                };
+                                render_msg(usage).await?;
+                                continue;
+                            };
+
+                            let action = match sub_cmd.as_str() {
+                                "pin" => "pin",
+                                "unpin" => "unpin",
+                                _ => "remove",
+                            };
+                            let endpoint = format!("{prefix}/{action}");
+
+                            match send_post(client, &endpoint, Some(&NoteQuery { id, global })).await
+                            {
+                                Ok(res) => match action {
+                                    "remove" => {
+                                        let g = if global { "g" } else { "" };
+                                        format!("Removed note `{g}{id}`.")
+                                    }
+                                    _ => res.text().await.unwrap_or_default(),
+                                },
+                                Err(err) => err,
                             }
-                            Err(_) => "Usage: /notes remove <id>".to_string(),
-                        },
+                        }
 
                         // note -> long-term fact (and the note is removed)
                         "promote" => match payload.trim().parse::<u16>() {
                             Ok(note_id) => {
-                                let notes = match send_post::<()>(client, &list_url, None).await {
-                                    Ok(res) => {
-                                        res.json::<Vec<SessionNote>>().await.unwrap_or_default()
-                                    }
+                                let view = match send_post::<()>(client, &list_url, None).await {
+                                    Ok(res) => res.json::<NotesView>().await.unwrap_or_default(),
                                     Err(err) => {
                                         render_msg(err).await?;
                                         continue;
                                     }
                                 };
 
-                                match notes.into_iter().find(|n| n.id == note_id) {
+                                match view.session.into_iter().find(|n| n.id == note_id) {
                                     None => format!("Note `{note_id}` not found."),
                                     Some(note) => {
                                         let fact_url =
@@ -588,13 +542,13 @@ pub async fn render_input(
 
                                         match send_post(client, &fact_url, Some(&query)).await {
                                             Ok(_) => {
-                                                let remove_url = format!(
-                                                    "{base_url}/sessions/{sid}/notes/remove"
-                                                );
                                                 let _ = send_post(
                                                     client,
-                                                    &remove_url,
-                                                    Some(&RemoveQuery { id: note_id as u64 }),
+                                                    &format!("{prefix}/remove"),
+                                                    Some(&NoteQuery {
+                                                        id: note_id,
+                                                        global: false,
+                                                    }),
                                                 )
                                                 .await;
                                                 format!(
@@ -611,14 +565,120 @@ pub async fn render_input(
                         },
 
                         "clear" | "clean" => {
-                            let endpoint = format!("{base_url}/sessions/{sid}/notes/clear");
-                            match send_post::<()>(client, &endpoint, None).await {
+                            let endpoint = format!("{prefix}/clear");
+                            match send_post(
+                                client,
+                                &endpoint,
+                                Some(&ScopeQuery { global: is_global }),
+                            )
+                            .await
+                            {
+                                Ok(_) if is_global => "Global pinned notes cleared.".to_string(),
                                 Ok(_) => "Session notes cleared.".to_string(),
                                 Err(err) => err,
                             }
                         }
 
-                        _ => "Unknown notes subcommand. Available: list, remove, promote, clear"
+                        _ => "Unknown notes subcommand. Available: list, pin, unpin, remove, promote, clear"
+                            .to_string(),
+                    };
+
+                    render_msg(msg).await?;
+                    continue;
+                }
+
+                // the user's custom prompt: stored in the database, added to every request
+                "prompt" => {
+                    let get_url = format!("{base_url}/users/{}/prompt/get", sid.user_id);
+                    let set_url = format!("{base_url}/users/{}/prompt/set", sid.user_id);
+
+                    let current = async {
+                        match send_post::<()>(client, &get_url, None).await {
+                            Ok(res) => res
+                                .json::<PromptData>()
+                                .await
+                                .map(|p| p.text)
+                                .map_err(|e| format!("Failed to parse JSON response: {e}")),
+                            Err(err) => Err(err),
+                        }
+                    };
+
+                    let msg = match sub_cmd.as_str() {
+                        "show" => match current.await {
+                            Ok(text) if text.trim().is_empty() => {
+                                "No custom prompt. Use /prompt to write one.".to_string()
+                            }
+                            Ok(text) => format!("Custom prompt:\n{text}"),
+                            Err(err) => err,
+                        },
+
+                        "set" => {
+                            if payload.trim().is_empty() {
+                                "Usage: /prompt set <text> (or just /prompt to open the editor)"
+                                    .to_string()
+                            } else {
+                                match send_post(
+                                    client,
+                                    &set_url,
+                                    Some(&PromptData {
+                                        text: payload.clone(),
+                                    }),
+                                )
+                                .await
+                                {
+                                    Ok(_) => "Custom prompt saved.".to_string(),
+                                    Err(err) => err,
+                                }
+                            }
+                        }
+
+                        "clear" | "clean" | "remove" => {
+                            match send_post(client, &set_url, Some(&PromptData::default())).await {
+                                Ok(_) => "Custom prompt removed.".to_string(),
+                                Err(err) => err,
+                            }
+                        }
+
+                        // the editor, pre-filled with the current prompt
+                        "" | "edit" => {
+                            let current = match current.await {
+                                Ok(text) => text,
+                                Err(err) => {
+                                    render_msg(err).await?;
+                                    continue;
+                                }
+                            };
+
+                            let edited = super::input_widget()
+                                .title(" Custom prompt ".bold().with(brand_color), Align::TopLeft)
+                                .title(
+                                    " [Alt+Enter] Save | [Esc] Cancel "
+                                        .bold()
+                                        .with(alt_color),
+                                    Align::BottomRight,
+                                )
+                                .max_height(super::INPUT_MAX_HEIGHT)
+                                .multiline(true)
+                                .default_val(current)
+                                .render()
+                                .await?;
+
+                            match edited {
+                                None => "Cancelled: the prompt is unchanged.".to_string(),
+                                Some(text) => {
+                                    let query = PromptData { text };
+                                    match send_post(client, &set_url, Some(&query)).await {
+                                        Ok(_) if query.text.trim().is_empty() => {
+                                            "Custom prompt removed.".to_string()
+                                        }
+                                        Ok(_) => "Custom prompt saved.".to_string(),
+                                        Err(err) => err,
+                                    }
+                                }
+                            }
+                        }
+
+                        _ => "Unknown prompt subcommand. Available: show, set, clear (or none to edit)"
                             .to_string(),
                     };
 
@@ -709,8 +769,51 @@ pub async fn render_input(
                 "clear" | "clean" => {
                     let endpoint = format!("{base_url}/sessions/{sid}/clear");
 
-                    let msg = match send_post::<()>(client, &endpoint, None).await {
-                        Ok(_) => "History cleared successfully.".to_string(),
+                    let msg =
+                        match send_post(client, &endpoint, Some(&ClearQuery { full: is_full }))
+                            .await
+                        {
+                            Ok(_) if is_full => "History and session notes cleared.".to_string(),
+                            Ok(_) => "History cleared successfully (notes are kept).".to_string(),
+                            Err(err) => err,
+                        };
+
+                    render_msg(msg).await?;
+                    continue;
+                }
+
+                // deletes old messages, the last pairs stay
+                "compact" => {
+                    let keep = match clean_args.first() {
+                        None => None,
+                        Some(arg) => match arg.parse::<usize>() {
+                            Ok(n) => Some(n),
+                            Err(_) => {
+                                render_msg("Usage: /compact [pairs] [-f|--full]").await?;
+                                continue;
+                            }
+                        },
+                    };
+                    let endpoint = format!("{base_url}/sessions/{sid}/compact");
+                    let query = CompactQuery {
+                        keep,
+                        full: is_full,
+                    };
+
+                    let msg = match send_post(client, &endpoint, Some(&query)).await {
+                        Ok(res) => match res.json::<CompactResult>().await {
+                            Ok(r) => format!(
+                                "Compacted: {} old pair(s) deleted, the last {} kept{}.",
+                                r.removed,
+                                r.kept,
+                                if r.notes_cleared {
+                                    ", session notes cleared"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            Err(e) => format!("Failed to parse JSON response: {e}"),
+                        },
                         Err(err) => err,
                     };
 

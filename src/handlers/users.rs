@@ -2,7 +2,7 @@
 
 use crate::{prelude::*, user::UserState};
 
-use osy_share::{FactProbe, ListQuery, RemoveQuery, SearchQuery, SetQuery};
+use osy_share::{FactProbe, ListQuery, PromptData, RemoveQuery, SearchQuery, SetQuery};
 
 macro_rules! get_user {
     ($uid:expr) => {{
@@ -168,70 +168,32 @@ pub async fn handle_user_facts_clear(uid: Paths<u64>) -> Response {
     }
 }
 
-/// API: Lists global rules for the specified user.
+/// API: Returns the user's custom prompt (empty text = none).
 #[log(uid = %*uid)]
-pub async fn handle_user_rules_list(uid: Paths<u64>, query: Json<ListQuery>) -> Response {
-    let ListQuery { count } = query.0;
-
+pub async fn handle_user_prompt_get(uid: Paths<u64>) -> Response {
     let user = get_user!(*uid);
 
-    match user.load_rules().await {
-        Ok(mut rules) => Response::ok().json({
-            if let Some(count) = count {
-                rules.truncate(count);
-            };
-            &rules
-        }),
+    match user.load_prompt().await {
+        Ok(text) => Response::ok().json(&PromptData { text }),
         Err(e) => {
-            error!("Failed to list global rules for user {}: {e}", *uid);
+            error!("Failed to load the custom prompt for user {}: {e}", *uid);
             Response::error().text(e.to_string())
         }
     }
 }
 
-/// API: Adds or updates a global user rule.
+/// API: Saves the user's custom prompt (empty text removes it). It is added to every request.
 #[log(uid = %*uid)]
-pub async fn handle_user_rules_set(uid: Paths<u64>, query: Json<SetQuery>) -> Response {
-    let SetQuery { id, text } = query.0;
+pub async fn handle_user_prompt_set(uid: Paths<u64>, query: Json<PromptData>) -> Response {
+    let PromptData { text } = query.0;
 
     let user = get_user!(*uid);
 
-    // save the rule as global (`is_global = true`)
-    match user.save_rule(id, text).await {
-        Ok(rule) => Response::ok().json(&rule),
+    match user.save_prompt(&text).await {
+        Ok(_) if text.trim().is_empty() => Response::ok().text("Custom prompt removed"),
+        Ok(_) => Response::ok().text("Custom prompt saved"),
         Err(e) => {
-            error!("Failed to set global rule for user {}: {e}", *uid);
-            Response::error().text(e.to_string())
-        }
-    }
-}
-
-/// API: Removes a global user rule by ID.
-#[log(uid = %*uid)]
-pub async fn handle_user_rules_remove(uid: Paths<u64>, query: Json<RemoveQuery>) -> Response {
-    let RemoveQuery { id } = query.0;
-
-    let user = get_user!(*uid);
-
-    match user.remove_rule(id).await {
-        Ok(true) => Response::ok().text("Global rule removed successfully"),
-        Ok(false) => Response::error().text(format!("Rule `{id}` not found")),
-        Err(e) => {
-            error!("Failed to remove rule `{id}` for user {}: {e}", *uid);
-            Response::error().text(e.to_string())
-        }
-    }
-}
-
-/// API: Clears all global rules for the user
-#[log(uid = %*uid)]
-pub async fn handle_user_rules_clear(uid: Paths<u64>) -> Response {
-    let user = get_user!(*uid);
-
-    match user.clear_rules().await {
-        Ok(_) => Response::ok().text("Global user rules cleared successfully"),
-        Err(e) => {
-            error!("Failed to clear global rules for user {}: {e}", *uid);
+            error!("Failed to save the custom prompt for user {}: {e}", *uid);
             Response::error().text(e.to_string())
         }
     }

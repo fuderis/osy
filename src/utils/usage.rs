@@ -11,18 +11,13 @@
 
 use crate::prelude::*;
 
-use anylm::{api::Messages, utils::count_tokens};
+use anylm::utils::count_tokens;
 use osy_share::Event;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Tokens of a text, counted by the `anylm` tokenizer (`cl100k_base`).
 pub fn text_tokens(text: &str) -> u64 {
     count_tokens(text) as u64
-}
-
-/// Tokens of the whole context (`Messages::tokens_count`, kept up to date by `anylm`).
-pub async fn messages_tokens(messages: &Arc<Mutex<Messages>>) -> u64 {
-    messages.lock().await.tokens_count as u64
 }
 
 /// Tokens of the serialized tool schemas (they are sent with every request).
@@ -35,7 +30,7 @@ pub fn tools_tokens<T: Serialize>(tools: &T) -> u64 {
 /// Sends the usage summary of a finished query to the client and writes it to the log (`osy trace`).
 pub async fn send_usage(tx: &Sender<Bytes>, usage: &Usage) {
     info!(
-        "[usage] {} prompt + {} completion tokens (local tokenizer)",
+        "[Usage] {} prompt + {} completion tokens (local tokenizer)",
         usage.prompt(),
         usage.completion()
     );
@@ -104,7 +99,10 @@ mod tests {
         let usage = Usage::new();
         usage.add_prompt(100);
         usage.add_completion(10);
-        assert_eq!((usage.prompt(), usage.completion(), usage.total()), (100, 10, 110));
+        assert_eq!(
+            (usage.prompt(), usage.completion(), usage.total()),
+            (100, 10, 110)
+        );
         assert!(!usage.exceeded(0), "0 means unlimited");
         assert!(!usage.exceeded(111));
         assert!(usage.exceeded(110));

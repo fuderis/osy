@@ -54,7 +54,7 @@ pub async fn handle_skill_query(
                             error!("[handle_skill_query{{sid={sid}}}] Failed to write turn pair: {e}");
                             Err(e)
                         } else {
-                            Session::spawn_compression(&session);
+                            Session::spawn_labeling(&session);
                             utils::send_usage(&tx, &usage).await;
                             let _ = tx.send(Event::Finish.into()).await;
                             Ok(())
@@ -127,7 +127,7 @@ pub async fn handle_skill(
     let mut fallback_used = false;
 
     // assembling context messages with config skill prompt & agent skill prompt
-    let agent_messages = {
+    let mut agent_messages = {
         let mut msgs = Messages::new();
         let mut system_content = vec![utils::system_prompt(&session_info, &cfg).into()];
 
@@ -147,8 +147,7 @@ pub async fn handle_skill(
              Never invent or assume tools that were not provided.".into()
         ]);
         msgs.add_message(message);
-
-        msgs.wrap()
+        msgs
     };
 
     let max_retries = exec_options.max_retries.max(1);
@@ -190,7 +189,7 @@ pub async fn handle_skill(
             } else {
                 "Step limit reached. Do not call tools anymore: report the result so far and clearly state what failed or is not done."
             };
-            agent_messages.lock().await.add_user(vec![notice.into()]);
+            agent_messages.add_user(vec![notice.into()]);
         }
 
         let mut tool_calls = vec![];
@@ -202,10 +201,10 @@ pub async fn handle_skill(
         }
 
         usage.add_prompt(
-            utils::messages_tokens(&agent_messages).await + if last_step { 0 } else { tools_size },
+            agent_messages.tokens_count as u64 + if last_step { 0 } else { tools_size },
         );
 
-        match completions.send(agent_messages.clone()).await {
+        match completions.send(&mut agent_messages).await {
             Ok(mut stream) => {
                 let mut chunk_error = None;
 
@@ -267,7 +266,7 @@ pub async fn handle_skill(
                             )
                             .await?;
 
-                            agent_messages.lock().await.add_user(vec![
+                            agent_messages.add_user(vec![
                                 format!("An error occurred during output generation: {err}. Please try again using tools.").into()
                             ]);
 
@@ -309,7 +308,7 @@ pub async fn handle_skill(
                         )
                         .await?;
 
-                        agent_messages.lock().await.add_user(vec![
+                        agent_messages.add_user(vec![
                             "You did not call any tools. Please execute the requested task using tools now.".into()
                         ]);
 
@@ -347,7 +346,7 @@ pub async fn handle_skill(
                         )
                         .await?;
 
-                        agent_messages.lock().await.add_user(vec![
+                        agent_messages.add_user(vec![
                             format!("Failed to process request due to error: {e}. Please attempt to execute the task again.").into()
                         ]);
 
@@ -466,9 +465,8 @@ pub async fn handle_skill(
         }
 
         if !blocked.is_empty() {
-            let mut guard = agent_messages.lock().await;
             for (tool_call_id, text) in blocked {
-                guard.push_content(
+                agent_messages.push_content(
                     Some(&tool_call_id),
                     Content::text(format!("Tool execution result:\n{text}")),
                 );
@@ -485,8 +483,7 @@ pub async fn handle_skill(
                 maybe_res = sub_workers.join_next() => {
                     match maybe_res {
                         Some(Ok(Ok((tool_call_id, result_text)))) => {
-                            let mut guard = agent_messages.lock().await;
-                            guard.push_content(
+                            agent_messages.push_content(
                                 Some(&tool_call_id),
                                 Content::text(format!("Tool execution result:\n{result_text}")),
                             );

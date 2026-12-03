@@ -30,8 +30,8 @@ pub use skill::*;
 pub mod fact;
 pub use fact::*;
 
-pub mod rule;
-pub use rule::*;
+pub mod prompt;
+pub use prompt::*;
 
 pub mod note;
 pub use note::*;

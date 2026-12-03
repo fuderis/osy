@@ -10,14 +10,17 @@
 //! * [`Risk::Dangerous`]: known destructive patterns (`rm -rf`, disk tools, `git reset --hard`,
 //!   piping into a shell, root privileges...). Always asks, with a warning.
 //!
-//! The command lists live in the config (`Config::get().command`). Checks of flags and
+//! The command lists are compact tables right below ([`SAFE`], [`DANGEROUS`], [`PATTERNS`]...); the user
+//! only adds to them in `config.toml` (`[command] extra_*`, see `CommandOptions`). Checks of flags and
 //! subcommands (`rm -r`, `sed -i`, `git push --force`...) stay in code and always win over lists.
 //!
 //! This is a safety net against mistakes of the model, not a sandbox against a hostile one:
 //! the allowlist approach (unknown means "ask") keeps it conservative, but a user who confirms
 //! a script is still responsible for reading it.
 
-use crate::config::{CommandOptions, Config, Marker, ScriptConfirm};
+use crate::config::{CommandOptions, Config, ScriptConfirm};
+
+use std::collections::{HashMap, HashSet};
 
 /// How risky a script is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,18 +73,16 @@ pub fn needs_confirmation(mode: ScriptConfirm, assessment: &Assessment) -> bool 
 }
 
 /// Classifies a script with the command lists from the config.
-pub fn assess(code: &str, use_sudo: bool) -> Assessment {
+pub fn assess(code: &str) -> Assessment {
     let config = Config::get();
-    assess_with(code, use_sudo, &config.command)
+    assess_with(code, &config.command)
 }
 
-/// Classifies a script with explicit command lists (used by [`assess`] and the tests).
-pub fn assess_with(code: &str, use_sudo: bool, rules: &CommandOptions) -> Assessment {
-    if use_sudo {
-        return Assessment::dangerous("runs with root privileges (sudo)");
-    }
+/// Classifies a script with explicit user additions (used by [`assess`] and the tests).
+pub fn assess_with(code: &str, extra: &CommandOptions) -> Assessment {
+    let lists = Lists::new(extra);
 
-    if let Some(reason) = raw_danger(code, rules) {
+    if let Some(reason) = lists.raw_danger(code) {
         return Assessment::dangerous(reason);
     }
 
@@ -90,9 +91,17 @@ pub fn assess_with(code: &str, use_sudo: bool, rules: &CommandOptions) -> Assess
         Err(why) => return Assessment::review(why),
     };
 
+    if parsed
+        .commands
+        .iter()
+        .any(|cmd| command_uses_sudo(cmd, &lists))
+    {
+        return Assessment::dangerous("runs with root privileges (sudo)");
+    }
+
     let mut review: Option<String> = parsed.tainted.map(str::to_owned);
     for command in &parsed.commands {
-        match judge(command, rules) {
+        match judge(command, &lists) {
             Verdict::Danger(reason) => return Assessment::dangerous(reason),
             Verdict::Review(reason) => {
                 review.get_or_insert(reason);
@@ -107,35 +116,234 @@ pub fn assess_with(code: &str, use_sudo: bool, rules: &CommandOptions) -> Assess
     }
 }
 
+/// Returns `true` if any command in the script invokes `sudo` (directly, via path,
+/// after assignments, or through wrappers).
+pub fn uses_sudo(code: &str) -> bool {
+    let lists = Lists::new(&Config::get().command);
+    parse(code)
+        .map(|parsed| {
+            parsed
+                .commands
+                .iter()
+                .any(|cmd| command_uses_sudo(cmd, &lists))
+        })
+        .unwrap_or(false)
+}
+
+fn command_uses_sudo(command: &Command, lists: &Lists) -> bool {
+    let mut words: Vec<&str> = command
+        .words
+        .iter()
+        .skip_while(|w| is_assignment(w))
+        .map(String::as_str)
+        .collect();
+
+    loop {
+        let Some(&first) = words.first() else {
+            return false;
+        };
+        let name = command_name(first);
+        if name == "sudo" {
+            return true;
+        }
+        if !lists.wrappers.contains(&name) {
+            return false;
+        }
+        words = words[1..]
+            .iter()
+            .copied()
+            .skip_while(|a| a.starts_with('-') || a.parse::<f64>().is_ok())
+            .collect();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
-// Raw text markers (they also catch code hidden in quotes: `bash -c "rm -rf /"`)
+// The lists: built-in tables + the user's additions
 // ---------------------------------------------------------------------------------------------
 
-/// Whitespace-normalised lowercase form of a marker (`compact` = no whitespace at all).
-fn normalise(pattern: &str, compact: bool) -> String {
-    let lower = pattern.to_lowercase();
-    if compact {
+/// Read-only commands: run without a question (whitespace-separated).
+const SAFE: &str = "\
+    ls dir pwd cd chdir echo printf cat head tail wc cal whoami id uname uptime df du free ps \
+    which whereis type file stat grep egrep fgrep uniq cut tr diff cmp basename dirname realpath \
+    readlink nproc lscpu lsblk lsusb lspci lsof ss sleep true false test [ seq bc expr jq \
+    md5sum sha1sum sha256sum sha512sum nl tac rev column fold paste comm od xxd hexdump strings \
+    ver where systeminfo tasklist findstr vol find";
+
+/// Always dangerous commands: `names # warning`.
+const DANGEROUS: &[&str] = &[
+    "sudo su doas pkexec # escalates privileges",
+    "shred wipefs fdisk sfdisk parted gdisk mkswap dd format diskpart # low-level disk operation",
+    "shutdown reboot poweroff halt telinit # shuts down or reboots the machine",
+];
+
+/// Dangerous texts anywhere in a script (they also catch code hidden in quotes: `bash -c "rm -rf /"`):
+/// `text # warning`. A text without spaces is also searched with all whitespace removed from the script.
+const PATTERNS: &[&str] = &[
+    ":(){ # looks like a fork bomb",
+    "rm -rf # removes files recursively and forcefully",
+    "rm -fr # removes files recursively and forcefully",
+    "--no-preserve-root # removes the root directory",
+    "drop database # drops a database",
+    "drop table # drops a table",
+    "truncate table # empties a table",
+    "mkfs # formats a disk",
+    "format c: # formats a disk",
+    "diskpart # partitions a disk",
+    "del /s # deletes files recursively",
+    "del /q # deletes files silently",
+    "rd /s # removes folders recursively",
+    "rmdir /s # removes folders recursively",
+    "reg delete # edits the registry",
+    "chmod -r # changes permissions recursively",
+    "chmod 777 # opens permissions to everyone",
+    "chown -r # changes owners recursively",
+    "git push --force # force-pushes",
+    "git push -f # force-pushes",
+    "git reset --hard # discards local changes",
+    "git clean -f # deletes untracked files",
+    "of=/dev/ # writes to a device",
+    ">/dev/sd # writes to a disk",
+    ">/dev/hd # writes to a disk",
+    ">/dev/nvme # writes to a disk",
+];
+
+/// Interpreters that are dangerous when data is piped into them (`curl ... | sh`).
+const PIPE_INTERPRETERS: &str = "\
+    sh bash zsh dash fish ksh csh tcsh eval source . exec python python3 perl ruby node php powershell pwsh";
+
+/// Wrappers: the wrapped command is judged, the script is at least reviewed.
+const WRAPPERS: &str = "xargs nohup time nice ionice env command timeout watch stdbuf setsid";
+
+/// Parts of paths and names that usually hold secrets (even reading them is confirmed).
+const SECRETS: &str = "\
+    .ssh id_rsa id_ed25519 .gnupg .aws .kube /etc/shadow /etc/sudoers .netrc .pgpass .git-credentials \
+    .npmrc .pypirc .env credential secret token wallet keychain private";
+
+/// A dangerous text of a script.
+struct Pattern {
+    /// Lowercase, whitespace-normalised.
+    text: String,
+    /// It has no spaces: it is also searched in the script without any whitespace.
+    glued: bool,
+    reason: String,
+}
+
+/// All lists in one place: the built-in tables plus the user's additions.
+struct Lists {
+    safe: HashSet<String>,
+    dangerous: HashMap<String, String>,
+    patterns: Vec<Pattern>,
+    pipe_interpreters: HashSet<String>,
+    wrappers: HashSet<String>,
+    secrets: Vec<String>,
+}
+
+/// Splits `"left # reason"` (`reason` may be missing).
+fn split_entry(entry: &str) -> (&str, &str) {
+    match entry.split_once(" # ") {
+        Some((left, reason)) => (left.trim(), reason.trim()),
+        None => (entry.trim(), ""),
+    }
+}
+
+/// Lowercase words of whitespace-separated entries.
+fn words<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    entries
+        .into_iter()
+        .flat_map(|entry| entry.split_whitespace())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whitespace-normalised form of a text (`glued` = no whitespace at all).
+fn normalise(text: &str, glued: bool) -> String {
+    let lower = text.to_lowercase();
+    if glued {
         lower.split_whitespace().collect()
     } else {
         lower.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
-fn find_marker<'a>(markers: &'a [Marker], haystack: &str, compact: bool) -> Option<&'a Marker> {
-    markers.iter().find(|m| {
-        let pattern = normalise(&m.pattern, compact);
-        !pattern.is_empty() && haystack.contains(&pattern)
-    })
-}
+impl Lists {
+    fn new(extra: &CommandOptions) -> Self {
+        let safe = words(std::iter::once(SAFE).chain(extra.extra_safe.iter().map(String::as_str)))
+            .into_iter()
+            .collect();
 
-fn raw_danger(code: &str, rules: &CommandOptions) -> Option<String> {
-    let lower = code.to_lowercase();
-    let spaced = normalise(&lower, false);
-    let compact = normalise(&lower, true);
+        let mut dangerous = HashMap::new();
+        let dangerous_entries = DANGEROUS
+            .iter()
+            .copied()
+            .chain(extra.extra_dangerous.iter().map(String::as_str));
+        for entry in dangerous_entries {
+            let (names, reason) = split_entry(entry);
+            let reason = if reason.is_empty() {
+                "dangerous command"
+            } else {
+                reason
+            };
+            for name in words([names]) {
+                dangerous.insert(name, reason.to_owned());
+            }
+        }
 
-    find_marker(&rules.spaced_markers, &spaced, false)
-        .or_else(|| find_marker(&rules.compact_markers, &compact, true))
-        .map(|m| m.reason.clone())
+        let mut patterns = Vec::new();
+        let pattern_entries = PATTERNS
+            .iter()
+            .copied()
+            .chain(extra.extra_patterns.iter().map(String::as_str));
+        for entry in pattern_entries {
+            let (text, reason) = split_entry(entry);
+            let text = normalise(text, false);
+            // an empty text would match every script
+            if text.is_empty() {
+                continue;
+            }
+            patterns.push(Pattern {
+                glued: !text.contains(' '),
+                text,
+                reason: if reason.is_empty() {
+                    "dangerous text".to_owned()
+                } else {
+                    reason.to_owned()
+                },
+            });
+        }
+
+        Self {
+            safe,
+            dangerous,
+            patterns,
+            pipe_interpreters: words([PIPE_INTERPRETERS]).into_iter().collect(),
+            wrappers: words([WRAPPERS]).into_iter().collect(),
+            secrets: words(
+                std::iter::once(SECRETS).chain(extra.extra_secrets.iter().map(String::as_str)),
+            ),
+        }
+    }
+
+    /// Why a command (lowercase name) is always dangerous.
+    fn danger_reason(&self, name: &str) -> Option<&str> {
+        self.dangerous.get(name).map(String::as_str)
+    }
+
+    /// The first dangerous text found in the script.
+    fn raw_danger(&self, code: &str) -> Option<String> {
+        let spaced = normalise(code, false);
+        let glued = normalise(code, true);
+
+        self.patterns
+            .iter()
+            .find(|p| spaced.contains(&p.text) || (p.glued && glued.contains(&p.text)))
+            .map(|p| p.reason.clone())
+    }
+
+    /// Does the word look like a path or a name that holds secrets?
+    fn looks_secret(&self, word: &str) -> bool {
+        let word = word.to_lowercase();
+        self.secrets.iter().any(|m| word.contains(m.as_str()))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -414,7 +622,7 @@ fn has_arg(args: &[String], names: &[&str]) -> bool {
     args.iter().any(|a| names.contains(&a.as_str()))
 }
 
-fn judge(command: &Command, rules: &CommandOptions) -> Verdict {
+fn judge(command: &Command, lists: &Lists) -> Verdict {
     let words: Vec<&String> = command
         .words
         .iter()
@@ -427,16 +635,16 @@ fn judge(command: &Command, rules: &CommandOptions) -> Verdict {
     let args: Vec<String> = words[1..].iter().map(|w| (*w).clone()).collect();
 
     // always dangerous commands from the config (privileges, disks, power)
-    if let Some(reason) = rules.danger_reason(&name) {
+    if let Some(reason) = lists.danger_reason(&name) {
         return danger(reason);
     }
 
-    if command.piped && rules.is_pipe_interpreter(&name) {
+    if command.piped && lists.pipe_interpreters.contains(&name) {
         return danger("pipes data into an interpreter (downloaded code would run blindly)");
     }
 
     // wrappers: judge the wrapped command
-    if rules.is_wrapper(&name) {
+    if lists.wrappers.contains(&name) {
         let inner: Vec<String> = args
             .iter()
             .skip_while(|a| a.starts_with('-') || a.parse::<f64>().is_ok())
@@ -446,7 +654,7 @@ fn judge(command: &Command, rules: &CommandOptions) -> Verdict {
             words: inner,
             piped: false,
         };
-        if let Verdict::Danger(reason) = judge(&inner, rules) {
+        if let Verdict::Danger(reason) = judge(&inner, lists) {
             return Verdict::Danger(reason);
         }
         return review(format!("runs another command through `{name}`"));
@@ -456,9 +664,9 @@ fn judge(command: &Command, rules: &CommandOptions) -> Verdict {
         return verdict;
     }
 
-    match read_only(&name, &args, rules) {
+    match read_only(&name, &args, lists) {
         Ok(()) => {
-            if let Some(word) = command.words.iter().find(|w| rules.looks_secret(w)) {
+            if let Some(word) = command.words.iter().find(|w| lists.looks_secret(w)) {
                 return review(format!("touches `{word}` that may hold secrets"));
             }
             Verdict::Safe
@@ -562,9 +770,9 @@ fn git(args: &[String]) -> Option<Verdict> {
 
 /// Is the command known to only READ (`Err` carries the reason why it is not provably so)?
 ///
-/// Commands with flag checks come first; the plain list from the config is the fallback,
+/// Commands with flag checks come first; the plain list of read-only commands is the fallback,
 /// so a flag check can never be bypassed by adding a command to the list.
-fn read_only(name: &str, args: &[String], rules: &CommandOptions) -> Result<(), String> {
+fn read_only(name: &str, args: &[String], lists: &Lists) -> Result<(), String> {
     let unsafe_flag = |flag: &str| Err(format!("`{name}` with `{flag}` may change something"));
 
     match name {
@@ -651,7 +859,7 @@ fn read_only(name: &str, args: &[String], rules: &CommandOptions) -> Result<(), 
             _ => Err(format!("`{name}` may change containers")),
         },
         "git" => git_read_only(args),
-        n if rules.is_safe(n) => Ok(()),
+        n if lists.safe.contains(n) => Ok(()),
         _ => Err(format!("`{name}` is not on the list of read-only commands")),
     }
 }
@@ -712,6 +920,7 @@ fn sed_writes(script: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// No user additions: only the built-in lists.
     fn rules() -> CommandOptions {
         CommandOptions::default()
     }
@@ -821,19 +1030,19 @@ mod tests {
     }
 
     #[test]
-    fn config_lists_are_respected() {
+    fn config_additions_are_respected() {
         let mut custom = rules();
-        custom.safe.push("tree".into());
+        custom.extra_safe.push("tree bat".into());
         custom
-            .dangerous
-            .insert("truncate".into(), "empties files".into());
-        custom.spaced_markers.push(Marker {
-            pattern: "Format  Disk".into(),
-            reason: "custom marker".into(),
-        });
+            .extra_dangerous
+            .push("truncate # empties files".into());
+        custom
+            .extra_patterns
+            .push("Format  Disk # custom marker".into());
 
         assert_eq!(assess_with("tree", false, &rules()).risk, Risk::Review);
         assert_eq!(assess_with("tree", false, &custom).risk, Risk::Safe);
+        assert_eq!(assess_with("bat file", false, &custom).risk, Risk::Safe);
 
         let truncate = assess_with("truncate -s 0 f", false, &custom);
         assert_eq!(truncate.risk, Risk::Dangerous);
@@ -845,18 +1054,52 @@ mod tests {
         );
 
         // a flag check always wins over the safe list
-        custom.safe.push("rm".into());
+        custom.extra_safe.push("rm".into());
         assert_eq!(
             assess_with("rm -rf x", false, &custom).risk,
             Risk::Dangerous
         );
 
-        // an empty marker must not match everything
-        custom.spaced_markers.push(Marker {
-            pattern: String::new(),
-            reason: "empty".into(),
-        });
+        // an empty pattern must not match everything
+        custom.extra_patterns.push(" # empty".into());
+        custom.extra_patterns.push(String::new());
         assert_eq!(assess_with("ls", false, &custom).risk, Risk::Safe);
+    }
+
+    #[test]
+    fn entries_without_a_reason_get_a_default_one() {
+        let mut custom = rules();
+        custom.extra_dangerous.push("wipe".into());
+        custom.extra_patterns.push("prod.db".into());
+
+        assert_eq!(
+            assess_with("wipe x", false, &custom).warning(),
+            Some("dangerous command")
+        );
+        assert_eq!(
+            assess_with("cat prod.db", false, &custom).warning(),
+            Some("dangerous text")
+        );
+    }
+
+    #[test]
+    fn extra_secrets_are_confirmed_even_for_reading() {
+        let mut custom = rules();
+        assert_eq!(assess_with("cat my.vault", false, &custom).risk, Risk::Safe);
+
+        custom.extra_secrets.push(".vault".into());
+        assert_eq!(
+            assess_with("cat my.vault", false, &custom).risk,
+            Risk::Review
+        );
+    }
+
+    #[test]
+    fn glued_patterns_are_found_through_spaces() {
+        // `>/dev/sd` has no spaces inside, so `> /dev/sda` is caught too
+        assert_eq!(risk("echo x > /dev/sda"), Risk::Dangerous);
+        // a pattern with spaces is matched as written (whitespace normalised), not glued
+        assert_eq!(risk("echo rm-rf"), Risk::Safe);
     }
 
     #[test]

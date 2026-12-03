@@ -17,7 +17,7 @@ never raw JSON or tool logs, so context stays small and cost stays predictable.
 Two goals drive every design decision:
 
 * **Save tokens.** No tool traces in history, a compact dialog map instead of full transcripts, facts retrieved on demand,
-  math in an embedded JS engine, and direct CLI calls that use no LLM at all.
+  calculations in `python3` through `run_script`, and direct CLI calls that use no LLM at all.
 * **Keep agents simple.** An agent is one binary and one `enum`. Transport, tool schemas, process lifecycle,
   dialogs and self-healing are the kernel's job.
 
@@ -41,15 +41,18 @@ Two goals drive every design decision:
 
 | Layer | Written by | Scope | In context |
 |---|---|---|---|
-| **Rules** | user | session or global | always |
 | **Facts** | model or user | user, across sessions | hybrid search: meaning (cosine) + exact words |
-| **Notes** | model | session | always, ≤ 12 short lines the model keeps for itself (`/notes`) |
-| **Dialog map** | kernel | session | always, one truncated line per turn, older turns as a rolling summary |
+| **Notes** | model (user pins) | session | always, ≤ 24 short lines: decisions, the user's session rules, active tasks (`/notes`) |
+| **Pins** | user | session or global (`-g`) | always; the model cannot drop a pinned note, a global pin applies to every session |
+| **Custom prompt** | user | user | always, edited with `/prompt`, read from the database on every request |
+| **Dialog map** | kernel | session | always, one truncated line per turn; `/compact` deletes old turns for good |
 | **History** | kernel | session | last exchange + `read_history` on demand |
+
+Sessions get a short label automatically after the second request (`/rename` overrides it).
 
 ### Self-healing
 
-Process crashes are repaired (agent restarted, request retried). Errors of tools, skills and JS become tool results, so the model
+Process crashes are repaired (agent restarted, request retried). Errors of tools and skills become tool results, so the model
 fixes the call itself and finished tasks are never re-run. Transport errors are retried with a pause within limits; the last step
 runs without tools to report honestly. Only if no plan can be obtained at all, the user is asked whether to retry.
 Details and known gaps: [docs/self-healing.md](docs/self-healing.md).
@@ -74,7 +77,18 @@ osy test.hello name=Bob       # call a tool directly, no LLM
 osy status                    # check the kernel and agents
 ```
 
-Inside the chat: `/facts`, `/rules`, `/notes`, `/clear`, `/help`, `/exit`.
+Inside the chat:
+
+| Command | Purpose |
+|---|---|
+| `/notes list \| pin <id> [-g] \| unpin <id> \| remove <id> \| clear` | The model's notes; `pin` protects a note from the model, `-g`/`--global` pins it for all sessions |
+| `/compact [n] [-f]` | Delete old messages, keep the last `n` pairs (default `preserve_pairs`); `-f`/`--full` also deletes the session notes |
+| `/clear [-f]` | Clear the history; `-f`/`--full` also deletes the session notes |
+| `/prompt` | Edit your custom prompt (`show`, `set <text>`, `clear`) |
+| `/facts`, `/rename`, `/clone`, `/new`, `/remove`, `/help`, `/exit` | Facts, session management |
+
+Calculations and complex actions run as `python3` scripts through `run_script` (the CLI asks before running anything that is not provably read-only);
+the script guard's lists are short tables in `src/utils/guard.rs`, you only add to them in `config.toml` (`[command] extra_safe = [...]`, see [docs/scripts.md](docs/scripts.md)).
 
 | Command | Purpose |
 |---|---|
@@ -113,7 +127,7 @@ The macro generates the skill prompt, tool schemas and dispatch. You implement t
 
 ## Ecosystem crates
 
-`rigging` (terminal UI) • `anylm` (LLM and embeddings client) • `cistern` (Sled + LanceDB) • `pearce` (Axum, Unix sockets, SSE) • `atoman` (state, config, logging) • Boa (embedded JS).
+`rigging` (terminal UI) • `anylm` (LLM and embeddings client) • `cistern` (Sled + LanceDB) • `pearce` (Axum, Unix sockets, SSE) • `atoman` (state, config, logging).
 
 ## Documentation
 
@@ -122,15 +136,15 @@ Architecture, request algorithms, dialogs, agent guide, self-healing, memory and
 ## Roadmap
 
 * [x] Isolated agents over Unix sockets, parallel skill execution
-* [x] Long-term facts (RAG), rules, dialog map
-* [x] Embedded JS runtime, interactive dialogs
+* [x] Long-term facts (RAG), dialog map, custom prompt
+* [x] Interactive dialogs; `python3` through `run_script` instead of an embedded JS runtime
 * [x] Tool errors returned to the model, no duplicate retries, loop guard
-* [x] Session notes (the model's own scratchpad)
+* [x] Session notes (the model's own notebook), pins (session and global), `/compact`, automatic session labels
 * [x] `ask_user`: the model asks for confirmation, data, a choice or a secret; sudo scripts
 * [x] `run_script`: shell scripts on the user's machine; read-only ones run silently, changes and dangerous commands need a confirmation
 * [x] Fact retrieval without translation round trips; hybrid search (cosine + exact words)
 * [x] Estimated token accounting and per-turn budget (exact provider usage: pending)
-* [ ] Native web search
+* [ ] Native web search (the `web_search` tool exists as a prototype: always 0 results)
 
 Contributions are welcome, especially in Rust systems code, IPC design and agent orchestration.
 

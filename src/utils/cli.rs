@@ -6,7 +6,7 @@ use rigging::{
     Stylize,
     render::Block,
     style::{Align, BorderStyle},
-    widgets::{ConfirmPrompt, Input, SelectMenu, Text},
+    widgets::{Confirm, ConfirmPrompt, Input, SelectMenu, Text},
 };
 
 pub const MIN_WIDTH: usize = 80;
@@ -29,22 +29,26 @@ pub async fn select_session(
 
     if let Ok(sessions) = response.json::<Vec<SessionMetadata>>().await {
         if !sessions.is_empty() {
-            let items: Vec<String> = sessions
-                .iter()
-                .map(|s| {
-                    if let Some(t) = &s.title {
-                        format!("[{}] {t}", s.session_id)
-                    } else {
-                        s.session_id.to_string()
-                    }
-                })
-                .collect();
+            let mut items = Vec::with_capacity(sessions.len() + 1);
+            items.push("New session".to_string());
+
+            for s in &sessions {
+                let label = if let Some(t) = &s.title {
+                    format!("[{}] {t}", s.session_id)
+                } else {
+                    s.session_id.to_string()
+                };
+                items.push(label);
+            }
 
             if let Some(selected_idx) = select_widget("Select a session to connect:", items)
                 .render()
                 .await?
             {
-                if let Some(selected) = sessions.get(selected_idx) {
+                if selected_idx == 0 {
+                    return Ok(Some(SessionId::new(uid)));
+                }
+                if let Some(selected) = sessions.get(selected_idx - 1) {
                     return Ok(Some(selected.session_id));
                 }
             }
@@ -62,7 +66,7 @@ pub async fn init_session(
     client: &Client,
     base_url: &str,
     sid: SessionId,
-    load_history: bool,
+    ask_history: bool,
 ) -> Result<()> {
     // initialize session on backend and retrieve history payload
     let init_res = client
@@ -101,7 +105,18 @@ pub async fn init_session(
                 .render()
                 .await?;
 
-            if load_history {
+            let show_history = if ask_history && msg_count > 0 {
+                confirm_widget("Show conversation history?")
+                    .default(Confirm::Yes)
+                    .render()
+                    .await?
+                    .map(|r| !matches!(r, Confirm::No))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if show_history {
                 for msg in valid_messages {
                     let is_user = msg.role == Role::User;
                     let border_c = if is_user { alt_color } else { brand_color };

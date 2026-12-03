@@ -2,37 +2,155 @@ use crate::{prelude::*, utils};
 
 use anylm::api::Message;
 use chrono::Local;
-use osy_share::{HandleQuery, SessionId};
-use rigging::{Stylize, style::Align, widgets::Print};
+use osy_share::{HandleQuery, ListQuery, SessionId, SessionMetadata};
+use rigging::{
+    Stylize,
+    style::Align,
+    widgets::{Confirm, Print},
+};
 
 /// API: Handles interactive chat with assistant.
 pub async fn handle_chat(
     uid: u64,
     sid: Option<SessionId>,
-    new_session: bool,
-    load_history: bool,
+    skill_scope: Option<String>,
+) -> Result<()> {
+    if uid == 0 {
+        return handle_new_chat(uid, skill_scope).await;
+    }
+
+    let port = Config::get().server.port;
+    let base_url = format!("http://127.0.0.1:{port}");
+    let client = Client::tcp();
+
+    let (target_sid, is_fresh_session) = if let Some(session_id) = sid {
+        (session_id, false)
+    } else if let Some(selected_sid) = utils::select_session(&client, &base_url, uid).await? {
+        (selected_sid, false)
+    } else {
+        (SessionId::new(uid), true)
+    };
+
+    run_chat_session(target_sid, is_fresh_session, skill_scope).await
+}
+
+/// API: Starts a new interactive chat session.
+pub async fn handle_new_chat(uid: u64, skill_scope: Option<String>) -> Result<()> {
+    let sid = SessionId::new(uid);
+    run_chat_session(sid, true, skill_scope).await
+}
+
+/// API: Interactively removes user sessions.
+pub async fn handle_chat_remove(uid: u64, sid: Option<SessionId>) -> Result<()> {
+    let port = Config::get().server.port;
+    let base_url = format!("http://127.0.0.1:{port}");
+    let client = Client::tcp();
+
+    if let Some(target_sid) = sid {
+        remove_single_session(&client, &base_url, target_sid).await?;
+        return Ok(());
+    }
+
+    loop {
+        let sessions_url = format!("{base_url}/users/{uid}/sessions");
+        let sessions_query = ListQuery { count: None };
+
+        let sessions = client
+            .post(&sessions_url)
+            .json(&sessions_query)
+            .send()
+            .await?
+            .json::<Vec<SessionMetadata>>()
+            .await
+            .unwrap_or_default();
+
+        if sessions.is_empty() {
+            Print::h2("No sessions found.").render().await?;
+            break;
+        }
+
+        let mut items = Vec::with_capacity(sessions.len() + 1);
+        items.push("Remove all sessions".to_string());
+
+        for s in &sessions {
+            let label = if let Some(t) = &s.title {
+                format!("[{}] {t}", s.session_id)
+            } else {
+                s.session_id.to_string()
+            };
+            items.push(label);
+        }
+
+        let Some(selected_idx) = utils::select_widget("Select a session to remove:", items)
+            .render()
+            .await?
+        else {
+            // user canceled (Esc / None) -> exit loop
+            break;
+        };
+
+        if selected_idx == 0 {
+            if !confirm_action("Remove ALL sessions?", false).await? {
+                continue;
+            }
+
+            let total = sessions.len();
+            let mut removed = 0usize;
+
+            for s in &sessions {
+                if remove_single_session(&client, &base_url, s.session_id).await? {
+                    removed += 1;
+                }
+            }
+
+            Print::success(format!("Removed {removed} of {total} sessions."))
+                .margin_bottom(1)
+                .render()
+                .await?;
+            continue;
+        }
+
+        if let Some(selected) = sessions.get(selected_idx - 1) {
+            let prompt = match &selected.title {
+                Some(title) => format!("Remove session [{}] \"{title}\"?", selected.session_id),
+                None => format!("Remove session {}?", selected.session_id),
+            };
+
+            if !confirm_action(&prompt, true).await? {
+                continue;
+            }
+
+            if remove_single_session(&client, &base_url, selected.session_id).await? {
+                Print::success(format!("Session {} removed.", selected.session_id))
+                    .margin_top(1)
+                    .render()
+                    .await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Runs an initialized chat session loop and flushes state on exit.
+async fn run_chat_session(
+    sid: SessionId,
+    is_fresh_session: bool,
     skill_scope: Option<String>,
 ) -> Result<()> {
     let port = Config::get().server.port;
     let base_url = format!("http://127.0.0.1:{port}");
     let client = Client::tcp();
-
-    // select session or create new
-    let sid = if new_session || uid == 0 {
-        SessionId::new(uid)
-    } else {
-        if let Some(session_id) = sid {
-            session_id
-        } else {
-            utils::select_session(&client, &base_url, uid)
-                .await?
-                .unwrap_or(SessionId::new(uid))
-        }
-    };
     let session_id = State::from(sid);
 
     // init session handling
-    utils::init_session(&client, &base_url, session_id.get_cloned(), load_history).await?;
+    utils::init_session(
+        &client,
+        &base_url,
+        session_id.get_cloned(),
+        !is_fresh_session,
+    )
+    .await?;
 
     let run_loop = async {
         loop {
@@ -109,4 +227,38 @@ pub async fn handle_chat(
     }
 
     res
+}
+
+/// Removes a single session by ID.
+async fn remove_single_session(client: &Client, base_url: &str, sid: SessionId) -> Result<bool> {
+    let delete_url = format!("{base_url}/sessions/{sid}/remove");
+
+    match client.post(&delete_url).send().await {
+        Ok(res) if res.status().is_success() => Ok(true),
+        Ok(res) => {
+            Print::error(format!("Failed to remove session {sid}: {}", res.status()))
+                .margin_top(1)
+                .render()
+                .await?;
+            Ok(false)
+        }
+        Err(e) => {
+            Print::error(format!("Failed to remove session {sid}: {e}"))
+                .margin_top(1)
+                .render()
+                .await?;
+            Ok(false)
+        }
+    }
+}
+
+/// Prompts user for confirmation with default value.
+async fn confirm_action(prompt: &str, default: bool) -> Result<bool> {
+    let confirmed = utils::confirm_widget(prompt)
+        .default(if default { Confirm::Yes } else { Confirm::No })
+        .render()
+        .await?
+        .map(|r| !matches!(r, Confirm::No))
+        .unwrap_or(false);
+    Ok(confirmed)
 }

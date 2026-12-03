@@ -7,7 +7,7 @@ that is already done.
 
 ## Principle
 
-**An execution error is an observation for the model, not an exception.** Any failure of a tool, skill or JS becomes the result text
+**An execution error is an observation for the model, not an exception.** Any failure of a tool or skill becomes the result text
 (`Tool error: …`); the model sees it and corrects the call at the next step. A human is asked only when the plan itself cannot be
 obtained (the LLM is unavailable).
 
@@ -16,7 +16,7 @@ flowchart TD
     E["Error"] --> K{"where?"}
     K -->|"LLM / stream<br/>(429, 5xx, drop, empty answer)"| B["pause 0.4→6.4 s + internal message<br/>repeat the same step"]
     K -->|"fatal LLM error<br/>(401/403, no credits, context too large)"| F["no retry: stop with a hint"]
-    K -->|"tool / skill / JS / arguments"| O["error text = tool result<br/>the model fixes the call"]
+    K -->|"tool / skill / arguments"| O["error text = tool result<br/>the model fixes the call"]
     K -->|"client disconnected"| X["stop, no retries"]
     B -->|"counters exhausted"| FB{"fallback_model set?"}
     FB -->|"yes, not used yet"| B2["switch model, counters reset"]
@@ -30,7 +30,7 @@ flowchart TD
 | Level | Where | What it catches | Reaction |
 |---|---|---|---|
 | **L0. Agent process** | `handlers/tools.rs`, `manager/agent.rs` | IPC request failed | `agent.ensure()` (restart) and **one** retry; if that fails, the error goes to L1 as a tool result |
-| **L1. Tool** | `handlers/skills.rs::run_sub_tool`, `handlers/tools.rs` | Tool error, invalid argument JSON, agent `Event::Error`, `js_eval`, a failed or declined `run_script` | The error text goes back to the model as a result; the user sees a status line |
+| **L1. Tool** | `handlers/skills.rs::run_sub_tool`, `handlers/tools.rs` | Tool error, invalid argument JSON, agent `Event::Error`, a failed or declined `run_script` (including a failed `python3` calculation) | The error text goes back to the model as a result; the user sees a status line |
 | **L2. LLM in a skill** | `handlers/skills.rs` | Request error, broken stream, empty answer | Internal message + pause + retry. Counters: `max_retries` consecutive, `max_total_errors` per run. Fatal errors are not retried; then the fallback model once |
 | **L3. Whole skill** | `builtin/use_skill.rs` | The skill failed (L2 exhausted, etc.) | The error becomes the `use_skill` result; the orchestrator decides: retry with other parameters or report (fatal errors: no retry hint) |
 | **L4. LLM in the orchestrator** | `handlers/query.rs` | The same errors during planning, invalid tool arguments | Internal message + pause + retry; fallback model once; then `Dialog::Confirm` (300 s). "Yes" repeats the iteration: nothing has been executed yet |
@@ -56,7 +56,6 @@ switches to this model once per iteration/skill run and resets the counters. Emp
 
 | Before | Now |
 |---|---|
-| A `js_eval` error finished the whole request | The text `JS Error: …` is returned to the model |
 | Tool errors and invalid argument JSON crashed the skill | Returned as the tool result (`Tool error: …`) |
 | An agent's `Event::Error` did not reach the result (the model saw nothing) | Accumulated and appended to the result; the user gets a `Thinking` status |
 | Empty tool result | Replaced with `Tool finished without output.` |

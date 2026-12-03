@@ -19,7 +19,6 @@ pub mod prelude;
 pub mod utils;
 
 pub mod manager;
-pub mod runtime;
 pub mod user;
 
 pub mod commands;
@@ -97,17 +96,25 @@ async fn main() -> Result<()> {
             )
             //    CHAT
             .cmd(
-                "chat -u|--uid=1 --sid= -n|--new=false -l|--load=false -s|--skill=",
-                "Enter interactive AI chat mode.",
+                "chat -u|--uid=1 --sid= -s|--skill=",
+                "Enter interactive chat mode.",
                 |ctx| async move {
-                    cmds::handle_chat(
-                        ctx.get("uid")?,
-                        ctx.get_opt("sid")?,
-                        ctx.get("new")?,
-                        ctx.get("load")?,
-                        ctx.get_opt("skill")?,
-                    )
-                    .await
+                    cmds::handle_chat(ctx.get("uid")?, ctx.get_opt("sid")?, ctx.get_opt("skill")?)
+                        .await
+                },
+            )
+            .cmd(
+                "chat new -u|--uid=1 -s|--skill=",
+                "Create a new session.",
+                |ctx| async move {
+                    cmds::handle_new_chat(ctx.get("uid")?, ctx.get_opt("sid")?).await
+                },
+            )
+            .cmd(
+                "chat remove -u|--uid=1 --sid=",
+                "Remove an user session.",
+                |ctx| async move {
+                    cmds::handle_chat_remove(ctx.get("uid")?, ctx.get_opt("sid")?).await
                 },
             )
             //    FACTS
@@ -200,31 +207,17 @@ async fn serve(_: CommandContext) -> Result<()> {
             "/users/{uid}/facts/reindex",
             hands::handle_user_facts_reindex,
         )
-        .post("/users/{uid}/rules/list", hands::handle_user_rules_list)
-        .post("/users/{uid}/rules/set", hands::handle_user_rules_set)
-        .post("/users/{uid}/rules/remove", hands::handle_user_rules_remove)
-        .post("/users/{uid}/rules/clear", hands::handle_user_rules_clear)
+        .post("/users/{uid}/prompt/get", hands::handle_user_prompt_get)
+        .post("/users/{uid}/prompt/set", hands::handle_user_prompt_set)
         //      SESSIONS
         .post("/sessions/{sid}/metadata", hands::handle_session_metadata)
         .post("/sessions/{sid}/init", hands::handle_session_init)
         .post("/sessions/{sid}/finish", hands::handle_session_finish)
         .post("/sessions/{sid}/rename", hands::handle_session_rename)
         .post("/sessions/{sid}/clear", hands::handle_session_clear)
+        .post("/sessions/{sid}/compact", hands::handle_session_compact)
         .post("/sessions/{sid}/remove", hands::handle_session_remove)
         .post("/sessions/{sid}/clone", hands::handle_session_clone)
-        .post(
-            "/sessions/{sid}/rules/list",
-            hands::handle_session_rules_list,
-        )
-        .post("/sessions/{sid}/rules/set", hands::handle_session_rules_set)
-        .post(
-            "/sessions/{sid}/rules/remove",
-            hands::handle_session_rules_remove,
-        )
-        .post(
-            "/sessions/{sid}/rules/clear",
-            hands::handle_session_rules_clear,
-        )
         .post(
             "/sessions/{sid}/notes/list",
             hands::handle_session_notes_list,
@@ -232,6 +225,11 @@ async fn serve(_: CommandContext) -> Result<()> {
         .post(
             "/sessions/{sid}/notes/remove",
             hands::handle_session_notes_remove,
+        )
+        .post("/sessions/{sid}/notes/pin", hands::handle_session_notes_pin)
+        .post(
+            "/sessions/{sid}/notes/unpin",
+            hands::handle_session_notes_unpin,
         )
         .post(
             "/sessions/{sid}/notes/clear",

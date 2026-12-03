@@ -28,7 +28,7 @@ pub enum SkillKind {
   `no_action` in `#[tool(..)]` means no arguments: `handle_x(tx)`.
 * `#[skill(facts = true)]` gives the skill's LLM the long-term memory tools (`remember_fact`, `search_fact`).
   They are **off by default**: their schemas cost tokens on every step.
-* The skill's LLM always gets `js_eval` and `ask_user` plus your tools (`run_script` is not given to skills).
+* The skill's LLM always gets `ask_user` plus your tools (`run_script` and `web_search` are not given to skills; there is no calculator: compute in your own code).
 
 ## Handler contract
 

@@ -19,13 +19,13 @@ Three entry points, three token "prices".
 
 ```mermaid
 flowchart TD
-    A([iteration N]) --> B["1. Context assembly<br/>rules · notes · dialog map (cached, last N turns + summary) · facts (once per request)"]
+    A([iteration N]) --> B["1. Context assembly<br/>custom prompt · global pins · session notes · dialog map (cached, last N turns) · facts (once per request)"]
     B --> C["2. Planning: LLM stream with tools<br/>(no tools on the last round; retry with a pause, fallback model)"]
     C -->|error / empty| C
     C -->|retries exhausted| R{"Dialog::Confirm<br/>retry?"}
     R -->|yes| A
     R -->|no| X([Error])
-    C --> D["3. Built-in tools in the model's order — after a valid plan<br/>(memory, notes, ask_user, js_eval, run_script; errors → result for the model;<br/>ask_user gates js_eval and run_script of the step)"]
+    C --> D["3. Built-in tools in the model's order — after a valid plan<br/>(memory, notes, ask_user, run_script, web_search; errors → result for the model;<br/>ask_user gates run_script of the step)"]
     D --> F["4. use_skill × K in parallel<br/>(skill error → use_skill result)"]
     F --> G{"next round needed?"}
     G -->|no| H["Usage + Finish + persist the pair"]
@@ -37,21 +37,21 @@ flowchart TD
 **Order of messages sent to the LLM** (stable → volatile, friendly to provider prompt caching)
 
 ```
-[system, Internal]  assist prompt + skill list + RULES + Dialog map (summary + last N turns)
+[system, Internal]  assist prompt + skill list + USER PROMPT + PINNED NOTES (global) + Dialog map (last N turns)
 [history]           last User → Assistant pair (+ steps of the current turn when recursing)
-[system, Internal]  base prompt (OS, path, time to the minute) + SESSION NOTES + USER FACTS
+[system, Internal]  base prompt (OS, path, time to the minute) + SESSION NOTES (with [pinned]) + USER FACTS
 [user]              current message (or the control prompt on iterations > 0)
 ```
 
 System blocks are **rebuilt on every iteration** and are filtered out of the carried history (`Role::System`):
-they used to pile up during recursion. The notes block is empty (zero tokens) until the model writes a note.
+they used to pile up during recursion. The note blocks and the custom prompt are empty (zero tokens) until something is written. The custom prompt (`/prompt`) is read from the database on every iteration.
 
 **Step by step**
 
-1. **Context.** Rules, notes, the dialog map (cached in `Session`, last `dialog_map_turns` turns plus the rolling summary of older ones), facts.
+1. **Context.** The custom prompt, global pins and session notes, the dialog map (cached in `Session`, last `dialog_map_turns` turns; older ones via `read_history`), facts.
    Facts are searched **once per request** by the user's own words (no translation; empty replies like "ok" are skipped)
    and reused by control rounds. The block is limited by `search_limit` and `facts_max_chars`.
-2. **Planning.** A stream with tools (`use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script`):
+2. **Planning.** A stream with tools (`use_skill`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script`, `web_search`):
    - `Chunk::Text` → immediately `Event::Answer`, accumulated;
    - tool calls are only **collected**; on the last round no tools are passed and stray calls are ignored
      (the last round is also forced when `max_tokens_per_turn` is used up);
@@ -60,17 +60,17 @@ they used to pile up during recursion. The notes block is empty (zero tokens) un
      `llm.fallback_model` is tried once.
 3. **Built-in tools** (`builtin::Builtin::run`) run in the order the model called them, after the whole plan is received. Their errors and unknown
    tools are returned to the model as text. Each result carries a `silent` flag: `remember_fact` and a successful `apply_notes` call are silent,
-   they need no extra LLM round if the model already answered. `js_eval`, `ask_user` and `run_script` are never silent.
-   **`ask_user`** gates the actions of the step: `js_eval` and `run_script` planned together with a question are **not run**
+   they need no extra LLM round if the model already answered. `ask_user`, `run_script` and `web_search` are never silent.
+   **`ask_user`** gates the actions of the step: a `run_script` planned together with a question are **not run**
    and get "Not executed: ask_user was called in the same step…"; the next round acts on the answer ([dialogs.md](dialogs.md)).
-   **`run_script`** sends a `Dialog::Script` to the CLI, which decides whether to ask ([scripts.md](scripts.md)). A JS error is the result `JS Error: …`.
+   **`run_script`** sends a `Dialog::Script` to the CLI, which decides whether to ask ([scripts.md](scripts.md)). Calculations go there too (`python3`, stdlib). **`web_search`** is a prototype: it returns "0 results" and tells the model not to retry. Dropping a **pinned** note through `apply_notes` is refused in the result.
 4. **Skills** in parallel. A failed skill writes the error into the `use_skill` result; the other tasks are unaffected.
-5. **Next round** is needed if there were skills or any non-silent tool result (JS, questions, **scripts**, "a similar fact exists"), or tools ran and the model wrote nothing.
+5. **Next round** is needed if there were skills or any non-silent tool result (questions, **scripts**, searches, "a similar fact exists"), or tools ran and the model wrote nothing.
    (Forgetting `run_script` in this condition used to end the turn with an empty answer right after the script.)
    **Exception (direct finalize):** if exactly one skill succeeded and the model did not set `finalize = "llm"`, its text is streamed to the user
    as the answer and **no control round is made** (saves a full LLM call). Before the last round the control prompt warns that no tools are left.
 6. **Finish.** `Event::Usage` (tokens counted by the `anylm` tokenizer: context + tool schemas per request, plus streamed output), `Finish`, `persist_turn_pair(root_user_msg, final_text)`: history receives only the original
-   question and the final text. A background task may fold old turns into the rolling summary ([memory.md](memory.md)).
+   question and the final text. A background task may give an untitled session a label after its second exchange ([memory.md](memory.md)).
 
 ### Reading the code
 
@@ -89,12 +89,12 @@ flowchart TD
     L --> P["Context: system prompt + skill prompt + agent prompt<br/>+ «MUST use tools» + query"]
     P --> I{"steps ≥ max?"}
     I -->|yes| E([Error: limit])
-    I -->|no| C["LLM stream with tools = js_eval, ask_user, [facts], agent tools"]
+    I -->|no| C["LLM stream with tools = ask_user, [facts], agent tools"]
     C -->|error / empty| RT["retry / fallback model / give up"]
     RT --> I
     C --> T{"tool calls?"}
     T -->|no| OUT([return the text])
-    T -->|yes| W["in parallel: js_eval, ask_user, facts,<br/>the rest → handle_tool (UDS)"]
+    T -->|yes| W["in parallel: ask_user, facts,<br/>the rest → handle_tool (UDS)"]
     W --> I
 ```
 
@@ -144,7 +144,8 @@ is rendered as is. No LLM is involved; the kernel only routes.
 | One action through a skill with `finalize = "llm"` | planning (1) + skill (≥ 2) + control (1) = ≥ 4 |
 | N parallel skills | as above + N·(≥ 2), control round included |
 | A question to the user (`ask_user`) | +1 round after the answer (the model must act on it) |
-| Every ~10 turns beyond the dialog-map window | +1 background completion (rolling summary), no waiting |
+| The 2nd exchange of an untitled session | +1 small background completion (the session label), no waiting; once per session |
+| A calculation | 1 `run_script` round (`python3`); the CLI asks for confirmation, see [scripts.md](scripts.md) |
 | `osy skill.tool` | 0 |
 
 Query translation and fact "normalization" no longer use an LLM. The dialog map does not read the database on every iteration (cache).

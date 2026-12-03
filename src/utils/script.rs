@@ -139,8 +139,7 @@ pub async fn sudo_probe() -> SudoAuth {
         Ok(out) if out.status.success() => SudoAuth::Ready,
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
-            if stderr.contains("password is required") || stderr.contains("terminal is required")
-            {
+            if stderr.contains("password is required") || stderr.contains("terminal is required") {
                 SudoAuth::NeedsPassword
             } else {
                 SudoAuth::Unavailable(stderr.trim().to_owned())
@@ -188,7 +187,9 @@ fn build_command(code: &str, elevation: &Elevation<'_>) -> StdResult<Command, St
     #[cfg(windows)]
     {
         if !matches!(elevation, Elevation::User) {
-            return Err("Running scripts as administrator (sudo) is not supported on Windows.".into());
+            return Err(
+                "Running scripts as administrator (sudo) is not supported on Windows.".into(),
+            );
         }
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(code);
@@ -210,7 +211,8 @@ fn build_command(code: &str, elevation: &Elevation<'_>) -> StdResult<Command, St
             }
             Elevation::Password(_) => {
                 let mut cmd = Command::new("sudo");
-                cmd.args(["-S", "-p", "", "-k", "--", "bash", "-c"]).arg(code);
+                cmd.args(["-S", "-p", "", "-k", "--", "bash", "-c"])
+                    .arg(code);
                 cmd
             }
         })
@@ -269,7 +271,10 @@ pub async fn run_script(code: &str, elevation: Elevation<'_>) -> CommandResult {
                 limit.as_secs()
             )
         } else {
-            format!("The script ran longer than {} s and was stopped.", limit.as_secs())
+            format!(
+                "The script ran longer than {} s and was stopped.",
+                limit.as_secs()
+            )
         }),
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -280,7 +285,10 @@ pub async fn run_script(code: &str, elevation: Elevation<'_>) -> CommandResult {
             }
 
             CommandResult {
-                stdout: cap_tail(String::from_utf8_lossy(&out.stdout).to_string(), OUTPUT_CAP_BYTES),
+                stdout: cap_tail(
+                    String::from_utf8_lossy(&out.stdout).to_string(),
+                    OUTPUT_CAP_BYTES,
+                ),
                 stderr: cap_tail(stderr, OUTPUT_CAP_BYTES),
                 exit_code: out
                     .status

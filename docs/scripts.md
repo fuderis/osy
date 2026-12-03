@@ -2,7 +2,7 @@
 
 `run_script` is a built-in tool of the **orchestrator** (skills do not get it). It sends a `Dialog::Script` to the user's CLI, which runs
 the script on the user's machine (bash, `cmd /C` on Windows) and returns `CommandResult { stdout, stderr, exit_code, success }`.
-Code: `src/builtin/run_script.rs` (tool), `src/utils/guard.rs` (classification), `src/utils/script.rs` (execution, sudo), `src/utils/response.rs` (dialog).
+Code: `src/tools/run_script.rs` (tool), `src/utils/guard.rs` (classification), `src/utils/script.rs` (execution, sudo), `src/utils/response.rs` (dialog).
 
 ## Who decides whether the user is asked
 
@@ -22,6 +22,34 @@ It is a safety net against the model's mistakes, not a sandbox against a hostile
 asked in both modes; there is deliberately no "never".
 
 A sender that has already asked the user itself (an agent, `Dialog::confirmed_script`) sends `needs_confirm = false` and is trusted: the user is asked once.
+
+## Calculations: `python3` instead of a JS engine
+
+The embedded JS runtime (`js_eval`) is gone. For exact calculations and non-trivial processing (math, dates and time zones, text/JSON/CSV)
+the model writes a small `python3` script (stdlib only) and calls `run_script`; the tool description and the prompt say so.
+`python3` is **not** on the read-only list (it can do anything), so such a script is `Review`: the CLI shows it and asks. Do not add
+`python3` to `extra_safe` unless you accept that the model's code then runs without a question. Skills do not get `run_script`, so they
+have no calculator (do arithmetic in the agent's own code).
+
+## Command lists (compact)
+
+The lists are tables at the top of `src/utils/guard.rs`: `SAFE` (read-only commands), `DANGEROUS` (`names # warning`), `PATTERNS`
+(`text # warning`), `PIPE_INTERPRETERS`, `WRAPPERS`, `SECRETS`. Checks of flags and subcommands (`rm -r`, `sed -i`, `git push --force`,
+`find -delete`…) are code and always win over the lists.
+
+`config.toml` only **adds** to the built-ins (defaults: nothing), so a short section is enough:
+
+```toml
+[command]
+extra_safe = ["tree", "bat"]                              # more read-only commands
+extra_dangerous = ["truncate # empties files"]            # always confirmed, with this warning
+extra_patterns = ["prod.db # touches the prod database"]  # dangerous text anywhere in a script
+extra_secrets = [".vault"]                                # names that hold secrets (even reading is confirmed)
+```
+
+An entry may have several whitespace-separated commands (`"a b c # reason"`); without ` # reason` a default warning is shown.
+A pattern without spaces (`>/dev/sd`) is also found when the script has spaces inside it (`> /dev/sda`). The old `[command]` lists
+(`safe`, `dangerous`, `spaced_markers`, …) are ignored: move your entries to the `extra_*` keys.
 
 ## Result for the model
 

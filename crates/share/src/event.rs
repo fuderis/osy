@@ -21,10 +21,6 @@ pub enum Dialog {
     Script {
         id: String,
         code: String,
-        /// Run the whole script as root (`sudo`). The client asks for the password itself:
-        /// it never travels through the kernel.
-        #[serde(default)]
-        use_sudo: bool,
         /// `true` (default): the client decides by itself whether to ask: scripts that are
         /// provably read-only run silently (`execution.script_confirm = "auto"`), everything else
         /// and every dangerous script is shown to the user first. `false`: the sender has already
@@ -112,17 +108,7 @@ impl Dialog {
         code: impl Into<String>,
         timeout: Duration,
     ) -> Result<Option<CommandResult>> {
-        Self::run_script(tx, code, false, true, timeout).await
-    }
-
-    /// Sends a script that must run as root (the CLI asks for the sudo password itself
-    /// and the user is asked to confirm the script first).
-    pub async fn sudo_script(
-        tx: &mpsc::Sender<Bytes>,
-        code: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<Option<CommandResult>> {
-        Self::run_script(tx, code, true, true, timeout).await
+        Self::run_script(tx, code, true, timeout).await
     }
 
     /// Sends a script that the user has ALREADY explicitly confirmed (for example with
@@ -130,17 +116,15 @@ impl Dialog {
     pub async fn confirmed_script(
         tx: &mpsc::Sender<Bytes>,
         code: impl Into<String>,
-        use_sudo: bool,
         timeout: Duration,
     ) -> Result<Option<CommandResult>> {
-        Self::run_script(tx, code, use_sudo, false, timeout).await
+        Self::run_script(tx, code, false, timeout).await
     }
 
     /// Sends a script for execution in the CLI (with `CommandResult` waiting).
     pub async fn run_script(
         tx: &mpsc::Sender<Bytes>,
         code: impl Into<String>,
-        use_sudo: bool,
         needs_confirm: bool,
         timeout: Duration,
     ) -> Result<Option<CommandResult>> {
@@ -148,7 +132,6 @@ impl Dialog {
         let dialog = Self::Script {
             id,
             code: code.into(),
-            use_sudo,
             needs_confirm,
         };
 

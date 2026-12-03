@@ -1,4 +1,4 @@
-//! `apply_notes`: the model's private scratchpad for the current session (see docs/notes-design.md).
+//! `apply_notes`: the model's notebook for the current session (see docs/notes-design.md).
 
 use super::{Access, Action, Ctx, Reply};
 use crate::prelude::*;
@@ -11,16 +11,17 @@ pub struct ApplyNotes {
     /// New notes, one short line each.
     #[serde(default)]
     pub add: Vec<String>,
-    /// IDs of notes to delete.
+    /// IDs of notes to delete (pinned notes are kept).
     #[serde(default)]
     pub drop: Vec<u64>,
 }
 
 impl Action for ApplyNotes {
     const NAME: &'static str = "apply_notes";
-    const DESCRIPTION: &'static str = "Private scratchpad for THIS session. Save short details you will need in later turns \
-         and that are not in the last exchange: clarified requirements, decisions, paths, IDs, \
-         partial results. One line per note. Drop outdated notes. \
+    const DESCRIPTION: &'static str = "Your notebook for THIS session; use it actively, as you go. Save: decisions and why, \
+         rules and preferences the user sets for this session, active tasks with their state, paths, IDs, partial results. \
+         One short line per note. Drop outdated notes; remove a task only after the USER confirms it is done. \
+         Notes marked [pinned] belong to the user and cannot be dropped. \
          Long-term facts about the user go to remember_fact instead.";
     const ACCESS: Access = Access::Main;
 }

@@ -9,7 +9,7 @@ The orchestrator sees only a short final text, not raw JSON and tool logs.
 The project optimizes two things:
 
 1. **Token economy.** Heavy context does not accumulate: tool traces are not stored, history is replaced by a "dialog map"
-   (plus a rolling summary of old turns), user knowledge is pulled through RAG, math goes to a JS engine, and direct calls
+   and the model's own notes, user knowledge is pulled through RAG, calculations go to `python3` through `run_script`, and direct calls
    (`osy skill.tool {...}`) use no LLM at all. A single skill result is shown to the user as is, without a rewriting round.
 2. **Agent ergonomics.** An agent is one binary and one `enum` with the `Skill` derive macro.
    Transport, tool schemas, lifecycle and dialogs are handled by the kernel ([agent-guide.md](agent-guide.md)).
@@ -25,8 +25,7 @@ flowchart LR
         direction TB
         H["handlers"] --> Q["handle_query<br/>(orchestrator)"]
         Q --> S["handle_skill<br/>(skill loop)"]
-        Q --> M["Memory: rules · facts · notes · history"]
-        Q --> JS["Boa JS runtime"]
+        Q --> M["Memory: facts · notes · history · custom prompt"]
         MG["Manager (agent processes)"]
     end
     S -- "UDS / SSE" --> A1["osy-system"]
@@ -44,7 +43,7 @@ flowchart LR
 | Path | Role |
 |---|---|
 | `src/` | The `osy` kernel binary (CLI + the `serve` server) |
-| `crates/share` | DTOs and protocol: `Event`, `Dialog`, `Skill`, `AgentMeta`, queries, `SessionId`, `UserFact`, `UserRule`, `SessionNotes`, the `SkillExt` trait |
+| `crates/share` | DTOs and protocol: `Event`, `Dialog`, `Skill`, `AgentMeta`, queries, `SessionId`, `UserFact`, `SessionNotes`, `PromptData`, the `SkillExt` trait |
 | `crates/skill` | proc-macro `#[derive(Skill)]`: generates `skills_list()`, `tools_list()`, `tool_call()` |
 | `crates/agent` | Agent template (`osy agent new`), embedded into the binary via `include_dir!` |
 
@@ -59,12 +58,11 @@ External ecosystem crates (not in the repository): `rigging` (TUI/CLI), `anylm` 
 | `handlers/query.rs` | **The orchestrator loop** (`handle_query`) |
 | `handlers/skills.rs` | **The skill loop** (`handle_skill`) and the direct skill query endpoint |
 | `handlers/tools.rs` | Calling one agent tool over IPC, agent auto-recovery, dialog relay, secret substitution |
-| `handlers/sessions.rs`, `users.rs` | CRUD of sessions, notes, facts, rules |
-| `builtin/` | Built-in tools, one file per tool, registered in `builtin/mod.rs` (`builtin!` list: parsing, schemas, scopes, dispatch): `use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script` |
-| `user/mod.rs` | `UserState`: Sled (metadata, rules) and LanceDB (facts), saving and searching facts |
-| `user/session.rs` | `Session`: pairs history, local rules, **notes**, dialog map (cached) with the rolling summary, cloning |
+| `handlers/sessions.rs`, `users.rs` | Sessions (rename, clear, **compact**, clone), notes and pins, facts, the custom prompt |
+| `tools/` | Built-in tools, one file per tool, registered in `tools/mod.rs` (`builtin!` list: parsing, schemas, scopes, dispatch): `use_skill`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script`, `web_search` (prototype: always 0 results) |
+| `user/mod.rs` | `UserState`: Sled (metadata, **global pinned notes, custom prompt**) and LanceDB (facts), saving and searching facts |
+| `user/session.rs` | `Session`: pairs history, `clear` / **`compact`**, **notes and pins**, dialog map (cached), **automatic label**, cloning |
 | `manager/` | Starting, checking and restarting agents, building the skill list and tool lists, the agent tool-schema cache |
-| `runtime/` | Boa JS sandbox with an iteration limit |
 | `commands/` | CLI command implementations (`chat`, `do`, `server`, `agent`, `trace`, `status`, `facts eval`) |
 | `utils/` | Embeddings, fact query building, backoff, error classification, token accounting, script runner (sudo, timeout), **script safety guard** (`guard.rs`), secrets vault, TUI widgets, event rendering |
 
@@ -72,9 +70,9 @@ External ecosystem crates (not in the repository): `rigging` (TUI/CLI), `anylm` 
 
 ```
 $share$/users/{uid}/
-├── userdata/            Sled: user_metadata, rules (global)
+├── userdata/            Sled: user_metadata, pinned_notes (global pins), user_prompt
 ├── context/             LanceDB: table facts (vector + UserFact)
-└── sessions/{sid}/      Sled: metadata, message(0..N) User→Assistant pairs, rules (local), notes, summary
+└── sessions/{sid}/      Sled: metadata, message(0..N) User→Assistant pairs, notes
 ```
 
 - `uid = 0` is an **ephemeral** user: the session is erased from disk on `finish`.
@@ -86,8 +84,8 @@ $share$/users/{uid}/
 | Group | Routes |
 |---|---|
 | Health | `GET /ping`, `/status`, `/refresh`, `/options` |
-| Users | `POST /users/{uid}/sessions`; `facts/{list,set,remove,clear,search,probe,reindex}`; `rules/{list,set,remove,clear}` |
-| Sessions | `POST /sessions/{sid}/{metadata,init,finish,rename,clear,remove,clone}`; `rules/{list,set,remove,clear}`; `notes/{list,remove,clear}` |
+| Users | `POST /users/{uid}/sessions`; `facts/{list,set,remove,clear,search,probe,reindex}`; `prompt/{get,set}` |
+| Sessions | `POST /sessions/{sid}/{metadata,init,finish,rename,clear,compact,remove,clone}`; `notes/{list,pin,unpin,remove,clear}` |
 | Queries | `POST /sessions/{sid}/query` (orchestrator), `/sessions/{sid}/skills/{skill}/query` (one skill), `/skills/{skill}/call/{tool}` (direct tool) |
 | Callback | `/callback/{id}`: answers to `Dialog` |
 
@@ -136,10 +134,10 @@ the `tool_call` dispatcher. `Skill` carries `name`, `description`, `prompt` and 
 
 | | Orchestrator | Skill (agent LLM loop) |
 |---|---|---|
-| Chat history | last pair + dialog map (+ rolling summary of old turns) | none |
-| Rules, facts (auto-RAG), notes | yes | no |
+| Chat history | last pair + dialog map | none |
+| Custom prompt, global pins, session notes, facts (auto-RAG) | yes | no |
 | Skill list | yes | no |
-| Tools | `use_skill`, `js_eval`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script` | `js_eval`, `ask_user` + the agent's tools (+ `remember_fact`, `search_fact` only with `facts = true`). Who may use a built-in tool is declared by its `Access` |
+| Tools | `use_skill`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script`, `web_search` | `ask_user` + the agent's tools (+ `remember_fact`, `search_fact` only with `facts = true`). Who may use a built-in tool is declared by its `Access` |
 | Input | the user's message | only the `query` written by the orchestrator |
 
 Agents "have no access to the user context". Precisely: they do not see the **dialog history** or the notes; a skill declared
@@ -151,13 +149,13 @@ with `facts = true` can reach long-term facts through `search_fact` and `remembe
 |---|---|
 | `server` | `port = 7878` |
 | `execution` | `max_retries = 3` (consecutive), `max_total_errors = 6`, `max_iterations = 5` (orchestrator), `skill_max_iterations = 8`, `max_identical_calls = 3`, `max_tokens_per_turn = 0` (local token count, 0 = unlimited), `sudo_cache_secs = 300`, `preserve_pairs = 1`, `script_confirm = "auto"` (`"always"` also confirms read-only scripts), `script_timeout_secs = 120` |
-| `runtime` | `instruction_limit = 5_000_000` (in fact a Boa loop-iteration limit) |
-| `llm` | prompts (`system`, `assist`, `skill`, `control`, `compress`), temperatures, `fallback_model` (empty = none), providers `completions` and `embeddings` |
-| `context` | `fact_similarity = 0.3` (cosine), `fact_margin = 0.12`, `hybrid_search = true`, `dedup_similarity = 0.92`, `search_limit = 8`, `facts_max_chars = 800`, `dialog_map_turns = 30`, `dialog_map_chars = 160`, `summary_every_turns = 10` (0 = off), `summary_max_chars = 1200` |
+| `command` | **additions** to the built-in lists of the script guard: `extra_safe`, `extra_dangerous`, `extra_patterns`, `extra_secrets` (all empty by default, see [scripts.md](scripts.md)) |
+| `llm` | prompts (`system`, `assist`, `skill`, `control`, `label`), temperatures (`assist`, `skill`, `label`), `fallback_model` (empty = none), providers `completions` and `embeddings` |
+| `context` | `fact_similarity = 0.3` (cosine), `fact_margin = 0.12`, `hybrid_search = true`, `dedup_similarity = 0.92`, `search_limit = 8`, `facts_max_chars = 800`, `dialog_map_turns = 30`, `dialog_map_chars = 160` |
 
 Default models: `qwen/qwen3-coder-next` (completions) and `perplexity/pplx-embed-v1-0.6b` (embeddings) via the OpenAI-compatible `routerai.ru`.
 
 > The config is read from disk and the default prompts are written to `config.toml` on first start. A prompt that was changed in
-> code (`assist`, `skill`, `control`; v0.29 added the Notes, `ask_user` and `finalize` rules) is applied only after the old
+> code (`assist`, `skill`, `control`; v0.29 added the Notes, `ask_user` and `finalize` rules, v0.30 the active use of notes and `python3`) is applied only after the old
 > value is removed from your `config.toml` (or the whole file). New numeric options are picked up automatically (`#[serde(default)]`);
-> obsolete keys (`translate_*`, `normalize_*`) are ignored.
+> obsolete keys (`translate_*`, `normalize_*`, `compress_*`, `summary_*`, `[runtime]`, the old `[command]` lists) are ignored.

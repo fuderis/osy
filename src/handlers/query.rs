@@ -10,7 +10,7 @@ use anylm::{
     api::{Content, Message, Messages, Role, Visibility},
     completions::{Chunk, Completions},
 };
-use osy_share::{Dialog, Event, HandleQuery, UserRule};
+use osy_share::{Dialog, Event, HandleQuery};
 use rigging::widgets::Confirm;
 use tokio::task::JoinSet;
 
@@ -34,12 +34,12 @@ pub async fn handle_user_query(paths: Paths<SessionId>, query: Json<HandleQuery>
                 let preserve_pairs = Config::get().execution.preserve_pairs;
                 let last_pairs = session.lock().await.read_last_pairs(preserve_pairs).await?;
 
-                let mut initial_msgs = Messages::new();
+                let mut messages = Messages::new();
                 for (prev_user, prev_assistant) in last_pairs {
-                    initial_msgs.add_message(prev_user);
-                    initial_msgs.add_message(prev_assistant);
+                    messages.add_message(prev_user);
+                    messages.add_message(prev_assistant);
                 }
-                let messages = Arc::new(Mutex::new(initial_msgs));
+                let messages = Arc::new(Mutex::new(messages));
 
                 handle_query(
                     sid,
@@ -107,7 +107,7 @@ async fn handle_query(
 
     // loop repeats the CURRENT iteration in case of an error
     'iteration_loop: loop {
-        // 1. Rules, Session Dialog Map & RAG facts
+        // 1. Custom prompt, pinned & session notes, Session Dialog Map & RAG facts
         let mut session_guard = session.lock().await;
         let base_system_prompt = utils::system_prompt(&session_guard.info, &cfg);
 
@@ -127,10 +127,17 @@ async fn handle_query(
             }
         };
 
-        let rules_prompt = match session_guard.load_rules().await {
-            Ok(rules) => build_rules_prompt(rules),
+        let user_prompt = match session_guard.user_prompt().await {
+            Ok(text) => build_user_prompt(&text),
             Err(e) => {
-                error!("[Rules] Failed to load session rules: {e}");
+                error!("[Prompt] Failed to load the custom prompt: {e}");
+                String::new()
+            }
+        };
+        let global_notes_prompt = match session_guard.global_notes_prompt().await {
+            Ok(block) => block,
+            Err(e) => {
+                error!("[Notes] Failed to load global notes: {e}");
                 String::new()
             }
         };
@@ -154,7 +161,7 @@ async fn handle_query(
         let facts_prompt = facts_cache.clone().unwrap_or_default();
 
         // 2. Preparing the context. Stable parts go first (better for provider prompt caching):
-        //    1) [system] assistant prompt + skills + rules + dialog map
+        //    1) [system] assistant prompt + skills + custom prompt + global pins + dialog map
         //    2) previous turn pair & steps of the current turn (WITHOUT old system blocks:
         //       they are rebuilt on every iteration, otherwise they pile up)
         //    3) [system] base prompt (OS, time) + facts
@@ -172,7 +179,12 @@ async fn handle_query(
             .llm
             .assist_prompt()
             .replace("{AGENTS_LIST}", &Manager::agents_doc().await);
-        let top_system = join_blocks([static_prompt, rules_prompt, dialog_map_prompt]);
+        let top_system = join_blocks([
+            static_prompt,
+            user_prompt,
+            global_notes_prompt,
+            dialog_map_prompt,
+        ]);
         let tail_system = join_blocks([base_system_prompt, notes_prompt, facts_prompt]);
 
         let mut builder = Messages::new()
@@ -188,12 +200,14 @@ async fn handle_query(
             );
         }
 
-        let messages = builder.message(message.clone()).wrap();
+        let messages = {
+            let msgs = builder.message(message.clone());
 
-        info!(
-            "Context prepared: {} messages",
-            messages.lock().await.messages.len()
-        );
+            info!("Context prepared: {} messages", msgs.messages.len());
+            warn!("{msgs:#?}"); // TEMP
+
+            Arc::new(Mutex::new(msgs))
+        };
 
         let mut agent_tasks: Vec<UseSkill> = vec![];
         // built-in tool calls in the order the model made them
@@ -223,9 +237,10 @@ async fn handle_query(
                 completions = completions.tools(tools);
             }
 
-            usage.add_prompt(utils::messages_tokens(&messages).await + tools_size);
+            usage.add_prompt(messages.lock().await.tokens_count as u64 + tools_size);
 
-            let mut response = match completions.send(messages.clone()).await {
+            let mut guard_msgs = messages.lock().await;
+            let mut response = match completions.send(&mut guard_msgs).await {
                 Ok(res) => res,
                 Err(e) => {
                     retry_count += 1;
@@ -321,6 +336,7 @@ async fn handle_query(
                     }
                 }
             }
+            drop(guard_msgs);
 
             usage.add_completion(utils::text_tokens(&text_response) + tool_tokens);
 
@@ -554,7 +570,7 @@ async fn handle_query(
                     &final_text_response,
                 )
                 .await?;
-                Session::spawn_compression(&session);
+                Session::spawn_labeling(&session);
             } else {
                 info!(
                     "Sub-tasks finished. Launching control query (iteration {})...",
@@ -592,7 +608,7 @@ async fn handle_query(
             info!("Query processing finished completely.");
 
             persist_turn_pair(&session, &messages, root_user_msg, &final_text_response).await?;
-            Session::spawn_compression(&session);
+            Session::spawn_labeling(&session);
         }
 
         break 'iteration_loop;
@@ -610,17 +626,14 @@ fn join_blocks<const N: usize>(blocks: [String; N]) -> String {
         .join("\n\n---\n")
 }
 
-/// Builds the rules block (the model does not need IDs and scopes: they are for the user's commands).
-fn build_rules_prompt(rules: Vec<UserRule>) -> String {
-    if rules.is_empty() {
+/// Builds the block with the user's custom prompt (`/prompt`); empty text = no block.
+fn build_user_prompt(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
         return String::new();
     }
 
-    let mut out = String::from("MANDATORY RULES & PREFERENCES (STRICTLY FOLLOW THEM):\n");
-    for rule in rules {
-        out.push_str(&format!("  * {}\n", rule.text.trim()));
-    }
-    out
+    format!("USER PROMPT (the user's own instructions, follow them):\n{text}")
 }
 
 /// Loads facts relevant to the user's message into a prompt block (empty if nothing is relevant).

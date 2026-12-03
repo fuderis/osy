@@ -15,7 +15,8 @@ use cistern::{
     gen_id,
 };
 use osy_share::{
-    SessionId, SessionMetadata, UserFact, UserMetadata, UserRule, embedding_text,
+    SessionId, SessionMetadata, SessionNotes, UserFact, UserMetadata, USER_PROMPT_MAX_CHARS,
+    embedding_text,
 };
 use tokio::sync::OnceCell;
 
@@ -36,7 +37,6 @@ type UserSlot = Arc<OnceCell<Arc<UserState>>>;
 static USERS: SharedMap<u64, UserSlot> = SharedMap::new();
 
 const FACTS_TABLE_NAME: &str = "facts";
-const RULES_TABLE_NAME: &str = "rules";
 
 /// User state.
 ///
@@ -45,7 +45,7 @@ const RULES_TABLE_NAME: &str = "rules";
 pub struct UserState {
     /// Unique user identifier.
     pub id: u64,
-    /// Key-Value database for user metadata & rules.
+    /// Key-Value database for user metadata, global notes and the custom prompt.
     pub kv_db: Arc<Storage>,
     /// Vector database for user facts.
     pub rag_db: Arc<Context>,
@@ -53,6 +53,8 @@ pub struct UserState {
     sessions: DashMap<SessionId, session::SharedSession>,
     /// Serializes read-modify-write cycles of the user metadata.
     meta_lock: Mutex<()>,
+    /// Serializes read-modify-write cycles of the globally pinned notes.
+    notes_lock: Mutex<()>,
     /// Serializes initialization of user sessions.
     init_lock: Mutex<()>,
 }
@@ -93,6 +95,7 @@ impl UserState {
             rag_db,
             sessions: DashMap::new(),
             meta_lock: Mutex::new(()),
+            notes_lock: Mutex::new(()),
             init_lock: Mutex::new(()),
         })
     }
@@ -225,56 +228,59 @@ impl UserState {
     }
 }
 
-impl UserState {
-    /// Returns list of all user's rules (global).
-    pub async fn load_rules(&self) -> Result<Vec<UserRule>> {
-        let table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
+/// Key of the globally pinned notes in the `global` table.
+const GLOBAL_NOTES_KEY: &str = "pinned_notes";
+/// Key of the custom prompt in the `global` table.
+const USER_PROMPT_KEY: &str = "user_prompt";
 
+impl UserState {
+    /// Loads the globally pinned notes (empty if there are none).
+    pub async fn load_global_notes(&self) -> Result<SessionNotes> {
+        let table = self.kv_db.open_table("global").await?;
         Ok(table
-            .read_all::<u64, UserRule>()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.1)
-            .collect())
+            .read::<_, SessionNotes>(GLOBAL_NOTES_KEY)
+            .await?
+            .unwrap_or_default())
     }
 
-    /// Retains new user rule (global).
-    pub async fn save_rule(&self, id: Option<u64>, text: String) -> Result<UserRule> {
-        let rule_id = id.unwrap_or_else(gen_id);
-        let rule = UserRule {
-            id: rule_id,
-            text,
-            is_global: true,
-            created_at: Utc::now(),
-        };
+    /// Changes the globally pinned notes atomically (read-modify-write under the notes lock).
+    pub async fn update_global_notes<R>(
+        &self,
+        f: impl FnOnce(&mut SessionNotes) -> R,
+    ) -> Result<R> {
+        let _guard = self.notes_lock.lock().await;
 
-        let table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
+        let mut notes = self.load_global_notes().await?;
+        let res = f(&mut notes);
 
-        table.write(rule_id, rule.clone()).await?;
+        let table = self.kv_db.open_table("global").await?;
+        table.write(GLOBAL_NOTES_KEY, notes).await?;
         table.flush().await?;
 
-        Ok(rule)
+        Ok(res)
     }
 
-    /// Removes user rule by ID (global).
-    pub async fn remove_rule(&self, id: u64) -> Result<bool> {
-        let table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
+    /// Loads the user's custom prompt (empty string = none).
+    pub async fn load_prompt(&self) -> Result<String> {
+        let table = self.kv_db.open_table("global").await?;
+        Ok(table
+            .read::<_, String>(USER_PROMPT_KEY)
+            .await?
+            .unwrap_or_default())
+    }
 
-        if table.read::<_, UserRule>(id).await?.is_some() {
-            table.remove(id).await?;
-            table.flush().await?;
-            return Ok(true);
+    /// Saves the user's custom prompt (empty text removes it). It is read on every request.
+    pub async fn save_prompt(&self, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.chars().count() > USER_PROMPT_MAX_CHARS {
+            return Err(Error::Custom(format!(
+                "The prompt is too long: at most {USER_PROMPT_MAX_CHARS} characters (it is sent with every request)."
+            ))
+            .into());
         }
 
-        Ok(false)
-    }
-
-    /// Removes all user's rules.
-    pub async fn clear_rules(&self) -> Result<()> {
-        let table = self.kv_db.open_table(RULES_TABLE_NAME).await?;
-
-        table.clear().await?;
+        let table = self.kv_db.open_table("global").await?;
+        table.write(USER_PROMPT_KEY, text.to_owned()).await?;
         table.flush().await?;
 
         Ok(())

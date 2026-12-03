@@ -20,9 +20,6 @@ const MODEL_STREAM_CHARS: usize = 6000;
 pub struct RunScript {
     /// Shell script code to execute (bash on Unix, cmd on Windows). A fresh shell on every call.
     pub code: String,
-    /// Run the whole script as root with `sudo` (the client asks for the password itself).
-    #[serde(default)]
-    pub use_sudo: bool,
 }
 
 impl Action for RunScript {
@@ -31,7 +28,10 @@ impl Action for RunScript {
          the exit code, stdout and stderr. The client itself asks the user to confirm every script that changes \
          something or looks dangerous (read-only scripts run without a question), so do NOT ask for confirmation \
          with ask_user first. Every call is a fresh shell: variables and `cd` are not kept between calls. \
-         Prefer small, clear scripts; inspect first, change second. Not for pure calculations (use js_eval).";
+         Prefer small, clear scripts; inspect first, change second. \
+         Use it for exact calculations and any non-trivial processing too: write `python3` (stdlib only: math, \
+         decimal, datetime, zoneinfo, json, re, statistics...) instead of estimating results, e.g. \
+         `python3 -c \"print(2**64)\"` or a heredoc `python3 - <<'PY' ... PY`. Print the result to stdout.";
     const ACCESS: Access = Access::Main;
     const GATED: bool = true;
 }
@@ -41,25 +41,21 @@ impl RunScript {
     ///
     /// Never fails: errors and declines become descriptive text so the model can react.
     pub async fn run(self, ctx: &Ctx<'_>) -> Reply {
-        let RunScript { code, use_sudo } = self;
+        let RunScript { code } = self;
 
         if code.trim().is_empty() {
             return Reply::new("Tool error: `code` must not be empty.");
         }
 
-        ctx.status(format!(
-            "Running script{}: {}",
-            if use_sudo { " (sudo)" } else { "" },
-            utils::preview(&code, 80)
-        ))
-        .await;
+        ctx.status(format!("Running script: {}", utils::preview(&code, 80)))
+            .await;
 
         // the client waits for the user AND runs the script: both limits are added up
         let wait = USER_WAIT + Duration::from_secs(Config::get().execution.script_timeout_secs);
 
         // `needs_confirm = true`: the client classifies the script and asks when it is not
         // provably read-only (the model has no way to turn this off)
-        let res = Dialog::run_script(ctx.tx, code, use_sudo, true, wait).await;
+        let res = Dialog::run_script(ctx.tx, code, true, wait).await;
 
         Reply::new(match res {
             Ok(Some(output)) => format_command_result(&output),
@@ -112,7 +108,10 @@ fn clip(text: &str, max_chars: usize) -> String {
     let tail_len = max_chars - head_len;
     let head: String = text.chars().take(head_len).collect();
     let tail: String = text.chars().skip(total - tail_len).collect();
-    format!("{head}\n[... {} characters omitted ...]\n{tail}", total - max_chars)
+    format!(
+        "{head}\n[... {} characters omitted ...]\n{tail}",
+        total - max_chars
+    )
 }
 
 #[cfg(test)]

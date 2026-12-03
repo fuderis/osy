@@ -16,7 +16,7 @@
 [package]
 name = "osy"
 description = "AI-Powered Toolkit Kernel (Experimental)."
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 
 [workspace]
@@ -29,18 +29,18 @@ osy-share.path = "crates/share"
 osy-skill.path = "crates/skill"
 
 tokio = { version = "1.54.1", features = ["full"] }
-atoman = { version = "0.15.1", features = ["full"] }
+atoman = { version = "0.15.2", features = ["full"] }
 macron = { version = "0.8.1", features = ["full"] }
 rigging = { version = "0.8.0", features = ["full"] }
 pearce = { version = "0.11.0", features = ["full"] }
-anylm = { version = "0.7.0", features = ["full"] }
+# anylm = { version = "0.7.0", features = ["full"] }
+anylm = { path = "../crates/anylm", features = ["full"] }
 cistern = { version = "0.7.0", features = ["full"] }
 
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 toml = "1.0.0"
 
-boa_engine = "0.21.1"
 chrono = { version = "0.4.42", features = ["serde"] }
 regex = "1.12.2"
 rand = "0.10.1"
@@ -70,7 +70,6 @@ macron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-boa_engine.workspace = true
 libc.workspace = true
 rand.workspace = true
 regex.workspace = true
