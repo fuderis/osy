@@ -5,7 +5,6 @@ use crate::prelude::*;
 
 use anylm::Schema;
 
-/// One batch of changes to the notebook.
 #[derive(Deserialize, Schema)]
 pub struct ApplyNotes {
     /// New notes, one short line each.
@@ -21,7 +20,6 @@ impl Action for ApplyNotes {
     const DESCRIPTION: &'static str = "Your notebook for THIS session; use it actively, as you go. Save: decisions and why, \
          rules and preferences the user sets for this session, active tasks with their state, paths, IDs, partial results. \
          One short line per note. Drop outdated notes; remove a task only after the USER confirms it is done. \
-         Notes marked [pinned] belong to the user and cannot be dropped. \
          Long-term facts about the user go to remember_fact instead.";
     const ACCESS: Access = Access::Main;
 }

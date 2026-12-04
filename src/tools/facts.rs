@@ -13,15 +13,15 @@ use std::{
 /// Short IDs remembered per user.
 const SHORT_IDS_KEEP: usize = 64;
 
+static SHORT_IDS: LazyLock<StdMutex<HashMap<u64, ShortIds>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
 /// Per-user mapping `#n -> real fact ID`: a 19-digit u64 costs many tokens in every result.
 #[derive(Default)]
 struct ShortIds {
     next: u32,
     items: Vec<(u32, u64)>,
 }
-
-static SHORT_IDS: LazyLock<StdMutex<HashMap<u64, ShortIds>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 #[derive(Deserialize, Schema)]
 pub struct RememberFact {
@@ -84,7 +84,8 @@ impl RememberFact {
 
 impl SearchFact {
     pub async fn run(self, ctx: &Ctx<'_>) -> Reply {
-        ctx.status(format!("Searching facts: \"{}\"", self.query)).await;
+        ctx.status(format!("Searching facts: \"{}\"", self.query))
+            .await;
 
         let user = match UserState::get_or_init(ctx.sid.user_id).await {
             Ok(user) => user,

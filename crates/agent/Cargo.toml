@@ -23,6 +23,7 @@ edition = "2024"
 osy-share.workspace = true
 osy-skill.workspace = true
 
+tokio.workspace = true
 atoman.workspace = true
 macron.workspace = true
 rigging.workspace = true

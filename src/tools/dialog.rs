@@ -11,7 +11,6 @@ use rigging::widgets::Confirm;
 /// Maximum number of options of a `select` dialog.
 const MAX_OPTIONS: usize = 12;
 
-/// The model's request to the user.
 #[derive(Deserialize, Schema)]
 pub struct AskUser {
     /// Dialog kind: "confirm" (yes/no), "input" (text or secret) or "select" (one of the options).

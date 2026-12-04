@@ -15,7 +15,6 @@ const USER_WAIT: Duration = Duration::from_secs(300);
 /// How many characters of one output stream the model gets (the head and the tail are kept).
 const MODEL_STREAM_CHARS: usize = 6000;
 
-/// Arguments for running a script on the client.
 #[derive(Deserialize, Schema)]
 pub struct RunScript {
     /// Shell script code to execute (bash on Unix, cmd on Windows). A fresh shell on every call.

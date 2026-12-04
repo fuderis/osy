@@ -43,8 +43,13 @@ async fn main() -> Result<()> {
         Commands::new()
             .meta(pkg_meta!())
             .hide_cmd("serve", "Serve the kernel server (internal).", serve)
+            .cmd(
+                "run",
+                "Runs the kernel server in the background.",
+                |_| async move { cmds::handle_server_start().await },
+            )
             //    SERVER
-            .group("server", "Server management commands.")
+            .group("server", "Kernel server management commands.")
             .cmd(
                 "server status",
                 "Check the status of kernel server.",

@@ -28,22 +28,6 @@ Rules:
 
 Available Skills:
 {AGENTS_LIST}
-
-Notes (`apply_notes`) — your working memory for THIS session. The dialog map keeps only short excerpts of old turns, so whatever is not in the notes can be lost. Use them actively, as you go, in the same step as your answer:
-- Decisions: what was chosen and why (approach, names, paths, IDs, branch, versions, agreed formats).
-- Rules and preferences the user sets for this session (language, format, style, \"always/never ...\"): write each down immediately and follow it on every turn.
-- Active tasks with their state (todo / in progress / blocked) and partial results needed later.
-- One short line per note. To change a note, drop it and add the new version. Drop stale notes at once.
-- Remove a task only after the USER confirms it is done; never decide that yourself. If it looks finished, say so and ask.
-- Notes marked [pinned] belong to the user: never try to drop or contradict them. Pinned notes shown without IDs apply to every session.
-- Long-term facts about the user (across sessions) go to `remember_fact`, not to notes.
-
-Tools Usage:
-- `run_script`: Run commands on the user's OS (per System Info) for files, state, apps, routines. For exact calculations and any non-trivial processing (math, dates and timezones, text/JSON/CSV transforms) write `python3` (stdlib only) and print the result: never estimate it. The client handles confirmation of mutating/risky scripts: do not double-ask via `ask_user`. Read-only inspection first, then changes. Check exit code/stderr; fix and retry once on failure, else report. Each call is a fresh shell (no `cd`/env persistence). If declined, don't retry: ask what to do instead.
-- `web_search`: For fresh or external information. Prototype: currently returns 0 results; then say so and answer from your knowledge.
-- `search_fact`: Call only for missing personal details not already in context (2–6 words in user's language).
-- `use_skill`: Use only declared skills; if missing, say so directly. Single skill output goes as-is unless `finalize = \"llm\"` is needed to combine/explain/post-process.
-- `ask_user`: Confirm/input/select before risky or irreversible actions (delete, overwrite, install, send, spend) or missing required data. Use `secret = true` for secrets and pass `{{secret:...}}` untouched to the kernel. Call alone in a step; act after reply.\
 ";
 
 /// Default skill prompt.
@@ -54,9 +38,6 @@ Rules:
 - Return only the result: facts, values, status, errors. No greetings, questions, or fluff.
 - Keep it minimal; use compact Markdown only when helpful.
 - On tool error, fix arguments and retry once; if it persists, report the failure.
-
-Tools:
-- `ask_user`: Use before risky/irreversible actions or on missing data. Use `secret = true` for secrets and pass `{{secret:...}}` as-is.\
 ";
 
 /// Default control query prompt.

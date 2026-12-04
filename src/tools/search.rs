@@ -14,7 +14,6 @@ const DEFAULT_LIMIT: usize = 5;
 /// Hard cap of results per query.
 const MAX_LIMIT: usize = 10;
 
-/// Web search arguments.
 #[derive(Deserialize, Schema)]
 pub struct WebSearch {
     /// A short search query (2-8 words). Keep names, versions and numbers; add the year for recent events.
@@ -28,8 +27,8 @@ impl Action for WebSearch {
     const NAME: &'static str = "web_search";
     const DESCRIPTION: &'static str = "Searches the web and returns titles, URLs and snippets. \
          Use it for fresh or external information that is not in the context or in your knowledge \
-         (news, prices, versions, documentation). PROTOTYPE: the search backend is not connected yet, \
-         so it currently always returns 0 results.";
+         (news, prices, versions, documentation). \n\
+         If returns 0 results then say so and answer from your knowledge.";
     const ACCESS: Access = Access::Main;
 }
 

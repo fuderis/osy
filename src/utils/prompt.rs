@@ -7,7 +7,7 @@ pub fn session_info(sid: SessionId) -> SessionInfo {
     let tz_minutes = (chrono::Local::now().offset().local_minus_utc() / 60) as i16;
     SessionInfo {
         id: sid,
-        system_info: Some(utils::system_info_cloned()),
+        system_info: Some(utils::system_info()),
         current_path: std::env::current_dir().ok(),
         timezone: tz_minutes,
     }
@@ -42,8 +42,6 @@ pub fn system_prompt(info: &SessionInfo, cfg: &Config) -> String {
         )
         .replace(
             "{DATETIME_LOCAL}",
-            &now_local
-                .format("%A, %B %d, %Y, %I:%M %p %Z")
-                .to_string(),
+            &now_local.format("%A, %B %d, %Y, %I:%M %p %Z").to_string(),
         )
 }

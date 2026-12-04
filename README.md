@@ -119,15 +119,20 @@ pub enum SkillKind {
 The macro generates the skill prompt, tool schemas and dispatch. You implement the handler and stream `Event`s back
 (see [docs/agent-guide.md](docs/agent-guide.md): confirmations, status streams, `current_path`, skill prompts).
 
-## Official agents
+## Official Agents
 
-* **[osy-system](https://github.com/fuderis/osy-system.git)**: system metrics, appearance, power and media, disks.
-* **[osy-forge](https://github.com/fuderis/osy-forge.git)**: development tools and Git.
-* **[osy-home](https://github.com/fuderis/osy-home.git)**: smart home on Arduino Pro Micro (IR, relays, servos, motors).
+* **[osy-music](https://github.com/fuderis/osy-music.git)**: Local music library management.
+* **[osy-forge](https://github.com/fuderis/osy-forge.git)**: Development tools and project management.
+* **[osy-home](https://github.com/fuderis/osy-home.git)**: Arduino smart home management.
+* **[osy-infra](https://github.com/fuderis/osy-infra.git)**: Remote VPS infrastructure management.
 
-## Ecosystem crates
+## Ecosystem Crates
 
-`rigging` (terminal UI) • `anylm` (LLM and embeddings client) • `cistern` (Sled + LanceDB) • `pearce` (Axum, Unix sockets, SSE) • `atoman` (state, config, logging).
+* **rigging**: Terminal UI framework.
+* **anylm**: LLM and embeddings client.
+* **cistern**: Sled + LanceDB database.
+* **pearce**: Web framework (Axum, Unix sockets, SSE).
+* **atoman**: Global state, config, logging.
 
 ## Documentation
 

@@ -8,7 +8,6 @@ use crate::{
 use anylm::{Content, Message, Messages, Schema};
 use osy_share::{Event, SessionInfo};
 
-/// Agent skill task data.
 #[derive(Deserialize, Schema)]
 pub struct UseSkill {
     #[schema(skip)]
@@ -27,7 +26,7 @@ pub struct UseSkill {
 
 impl Action for UseSkill {
     const NAME: &'static str = "use_skill";
-    const DESCRIPTION: &'static str = "Delegates a task using a specific skill.";
+    const DESCRIPTION: &'static str = "Delegates a task using a specific skill. Use only declared skills; if missing, say so directly.";
     const ACCESS: Access = Access::Main;
 }
 
