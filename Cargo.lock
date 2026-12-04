@@ -5097,7 +5097,7 @@ dependencies = [
 
 [[package]]
 name = "osy"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anylm",
  "atoman",
@@ -5159,7 +5159,7 @@ dependencies = [
 
 [[package]]
 name = "osy-infra"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anylm",
  "atoman",
@@ -5180,8 +5180,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "osy-music"
-version = "0.1.0"
+name = "osy-media"
+version = "0.3.0"
 dependencies = [
  "anylm",
  "atoman",
@@ -6259,9 +6259,9 @@ dependencies = [
 
 [[package]]
 name = "rigging"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d074d190500210350ff767188942900e6f499a9fd81714589da755fe140d8e1"
+checksum = "56992697b71432dca0e776733ea1691dda7dd75b983294bd8e403282116f1b52"
 dependencies = [
  "adot-tree-sitter-toml",
  "arc-swap",

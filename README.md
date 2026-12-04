@@ -121,7 +121,7 @@ The macro generates the skill prompt, tool schemas and dispatch. You implement t
 
 ## Official Agents
 
-* **[osy-music](https://github.com/fuderis/osy-music.git)**: Local music library management.
+* **[osy-media](https://github.com/fuderis/osy-media.git)**: Local media library management.
 * **[osy-forge](https://github.com/fuderis/osy-forge.git)**: Development tools and project management.
 * **[osy-home](https://github.com/fuderis/osy-home.git)**: Arduino smart home management.
 * **[osy-infra](https://github.com/fuderis/osy-infra.git)**: Remote VPS infrastructure management.

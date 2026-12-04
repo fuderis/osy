@@ -204,7 +204,7 @@ async fn handle_query(
             let msgs = builder.message(message.clone());
 
             info!("Context prepared: {} messages", msgs.messages.len());
-            warn!("{msgs:#?}"); // TEMP
+            // warn!("{msgs:#?}"); // DEBUG Messages debugging
 
             Arc::new(Mutex::new(msgs))
         };

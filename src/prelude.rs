@@ -7,7 +7,7 @@ pub use osy_share::{Id, SessionId};
 // Basic primitives
 pub use atoman::{
     DynError, Result, StdResult,
-    logger::{LogExt, Logger, Span, error, info, log, warn},
+    logger::{LogExt, Logger, Span, error, info, log, trace, warn},
     shared::{SharedMap, SharedSet},
     state::{State, StateGuard},
 };

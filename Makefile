@@ -85,8 +85,7 @@ install: stop build
 		fi; \
 	done
 	@printf "\033[1;32mCompleted\033[0m Installation finished\n"
-	@printf "\n───────────────────────────────────────────────────────\n"
-	@osy server start
+	@osy server start >/dev/null 2>&1 || true
 
 # 5. Installing agent by name
 install-agent: prepare
@@ -126,7 +125,8 @@ install-agent: prepare
 			echo "  ✗ Binary missing: $$src" >&2; \
 			exit 1; \
 		fi; \
-	done;
+	done; \
+	osy refresh >/dev/null 2>&1 || true
 
 # 6. Installing all agents
 install-agents: prepare
@@ -143,9 +143,8 @@ install-agents: prepare
 	fi; \
 	for ag in "$${agents_list[@]}"; do \
 		$(MAKE) install-agent name=$$ag || exit 1; \
-	done
-	@printf "\n───────────────────────────────────────────────────────\n"
-	@osy refresh
+	done; \
+	osy refresh >/dev/null 2>&1 || true
 
 # 7. Installing kernel & all agents
 install-all: install install-agents
